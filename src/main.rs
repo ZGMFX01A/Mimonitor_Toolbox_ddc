@@ -1208,14 +1208,14 @@ impl Render for MainWindow {
                     )
                     .child(
                         div()
-                            .id("repository-link")
+                            .id("product-home-link")
                             .cursor_pointer()
                             .flex_shrink_0()
                             .text_color(rgb(ThemeColors::ACCENT_CYAN()))
                             .hover(|s| s.text_color(rgb(ThemeColors::ACCENT_HOVER())))
-                            .child("GitHub · Mimonitor_Toolbox_ddc")
+                            .child("产品主页")
                             .on_click(|_, _, cx| {
-                                cx.open_url("https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc")
+                                cx.open_url("https://zgmfx01a.github.io/Mimonitor_Toolbox_ddc/")
                             }),
                     ),
             )

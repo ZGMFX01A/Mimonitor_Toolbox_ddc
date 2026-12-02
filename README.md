@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/app/icon.png" width="112" height="112" alt="Mimonitor 工具箱图标">
+
 # Mimonitor 工具箱
 
 **不用伸手找按键，坐在电脑前就能调显示器。**
