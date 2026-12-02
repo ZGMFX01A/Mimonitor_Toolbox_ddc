@@ -8,7 +8,7 @@
 
 在 Windows 桌面上集中管理小米 / Redmi 显示器，也能在同一面板分别调节其他外接屏的亮度。
 
-[下载 EXE](https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/releases) · [反馈问题](https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/issues) · [功能一览](#能做什么)
+[产品主页](https://zgmfx01a.github.io/Mimonitor_Toolbox_ddc/) · [下载 EXE](https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/releases) · [反馈问题](https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/issues) · [功能一览](#能做什么)
 
 ![Windows 10 / 11 x64](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D4?logo=windows&logoColor=white)
 ![小米 / Redmi](https://img.shields.io/badge/小米%20%2F%20Redmi-ADB-FF6900)
