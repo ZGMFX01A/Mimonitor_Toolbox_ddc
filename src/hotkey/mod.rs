@@ -270,16 +270,31 @@ impl GlobalHotkeyManager {
         let mut worker_guard = self.worker.lock();
         if let Some(mut handle) = worker_guard.take() {
             let (reply_tx, reply_rx) = sync_channel::<()>(1);
+            let mut stopped = false;
             if handle.cmd_tx.send(WorkerCommand::Stop { reply_tx }).is_ok() {
-                unsafe {
-                    let _ = PostThreadMessageW(
+                let posted = unsafe {
+                    PostThreadMessageW(
                         handle.thread_id,
                         WM_HOTKEY_WORKER_COMMAND,
                         WPARAM(0),
                         LPARAM(0),
+                    )
+                    .is_ok()
+                };
+                if posted && reply_rx.recv_timeout(Duration::from_millis(800)).is_ok() {
+                    stopped = true;
+                }
+            }
+            if !stopped {
+                // 若命令消息投递失败或超时，补发 WM_QUIT 确保 GetMessageW 必定唤醒退出
+                unsafe {
+                    let _ = PostThreadMessageW(
+                        handle.thread_id,
+                        windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                        WPARAM(0),
+                        LPARAM(0),
                     );
                 }
-                let _ = reply_rx.recv_timeout(Duration::from_millis(800));
             }
             if let Some(join) = handle.join_handle.take() {
                 let _ = join.join();
@@ -552,24 +567,36 @@ pub fn validate_and_plan_bindings(
 
 /// Win32 专用工作线程函数：负责消息循环、热键注册与注销
 fn run_worker_message_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<HotkeyEvent>) {
-    let mut hotkey_id_allocator = 1000i32;
     let mut registered_ids: Vec<i32> = Vec::new();
     let mut hotkey_events: HashMap<i32, HotkeyEvent> = HashMap::new();
 
     let mut msg = MSG::default();
 
     loop {
-        // 1. 处理所有排队的控制命令
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        // 1. 处理所有排队的控制命令（显式识别 Disconnected 防止孤儿线程永驻）
+        loop {
+            let cmd = match cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    for id in registered_ids.drain(..) {
+                        unsafe {
+                            let _ = UnregisterHotKey(None, id);
+                        }
+                    }
+                    return;
+                }
+            };
             match cmd {
                 WorkerCommand::Register { items, reply_tx } => {
-                    // 先注销上一次所有热键
+                    // 先注销上一次所有热键并重置分配器，避免长期运行后 ID 超出 Win32 0xBFFF 上限
                     for id in registered_ids.drain(..) {
                         unsafe {
                             let _ = UnregisterHotKey(None, id);
                         }
                     }
                     hotkey_events.clear();
+                    let mut hotkey_id_allocator = 1000i32;
 
                     let mut results = Vec::new();
 
@@ -610,6 +637,18 @@ fn run_worker_message_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<Hot
                             }
                         };
 
+                        if hotkey_id_allocator > 0xBFFF {
+                            results.push(SingleRegistrationResult {
+                                target_name: item.target_name,
+                                modifier: item.modifier_str,
+                                key: item.key_str,
+                                status: RegistrationStatus::SystemOccupied {
+                                    error_code: 0,
+                                    error_message: "热键 ID 达到系统上限".into(),
+                                },
+                            });
+                            continue;
+                        }
                         let id = hotkey_id_allocator;
                         hotkey_id_allocator += 1;
 
@@ -671,9 +710,9 @@ fn run_worker_message_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<Hot
             }
         }
 
-        // 2. 阻塞获取 Windows 线程消息（包括 WM_HOTKEY 与 WM_HOTKEY_WORKER_COMMAND）
-        let has_msg = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if !has_msg.as_bool() {
+        // 2. 阻塞获取 Windows 线程消息（GetMessageW 返回 0 表示 WM_QUIT，-1 表示出错，均必须退出防死循环）
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
             break;
         }
 

@@ -237,13 +237,14 @@ where
     R: Read + AsRawHandle + Send + 'static,
 {
     std::thread::spawn(move || {
-        let raw_handle = pipe.as_raw_handle() as *mut std::ffi::c_void;
+        let raw_handle = pipe.as_raw_handle();
         let mut result = Vec::new();
         let mut buffer = [0u8; 8192];
+        let mut exited_since: Option<Instant> = None;
 
         loop {
             // 1. 超时或外部显式取消信号：立即终止读取并退出线程
-            if stop_immediate.load(Ordering::Relaxed) {
+            if stop_immediate.load(Ordering::Acquire) {
                 break;
             }
 
@@ -291,10 +292,13 @@ where
                     Err(_) => break,
                 }
             } else {
-                // 当前管道暂无数据
-                // 若子进程已确认退出，说明所有尾部输出已经完整排空，正常安全结束
-                if child_exited.load(Ordering::Relaxed) {
-                    break;
+                // 当前管道暂无数据：若子进程已退出，则继续等待一小段尾部排空窗口，
+                // 直到对端写句柄关闭 (EOF) 或超过 600ms 防止孤儿子进程永驻挂起
+                if child_exited.load(Ordering::Acquire) {
+                    let since = *exited_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(600) {
+                        break;
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -436,8 +440,8 @@ pub fn is_adb_server_alive(timeout: Duration) -> bool {
         stream.write_all(b"000chost:version")?;
         let mut reply = [0u8; 12];
         stream.read_exact(&mut reply)?;
-        // Do not let an adb client automatically kill an incompatible server.
-        Ok(&reply[..8] == b"OKAY0004" && &reply[8..] == b"0029")
+        // 校验 ADB Server 返回合法的 host:version 响应格式（OKAY + 4位长度 + 4位十六进制协议版本），避免硬编码特定版本号
+        Ok(&reply[..8] == b"OKAY0004" && reply[8..].iter().all(|b| b.is_ascii_hexdigit()))
     };
     probe().unwrap_or(false)
 }
@@ -853,20 +857,12 @@ pub fn adb_run_with_custom_path(
         return Err(format!("ADB 命令执行超时 ({:?})", timeout));
     }
 
-    // 子进程已退出，通知 reader 排空尾部并正常结束
-    child_exited_flag.store(true, Ordering::SeqCst);
-
-    // 启动看门狗线程：确保 reader 在子孙进程持有管道时不会无限挂起
-    let stop_watchdog = stop_immediate.clone();
-    let watchdog = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(600));
-        stop_watchdog.store(true, Ordering::Relaxed);
-    });
+    // 子进程已退出，通知 reader 在 600ms 上限内排空尾部直至 EOF，无需额外派生看门狗线程
+    child_exited_flag.store(true, Ordering::Release);
 
     let stdout_bytes = stdout_reader.join().unwrap_or_default();
     let stderr_bytes = stderr_reader.join().unwrap_or_default();
-    stop_immediate.store(true, Ordering::Relaxed);
-    let _ = watchdog;
+    stop_immediate.store(true, Ordering::Release);
 
     // 清理本次命令的所有衍生子孙进程（若有孤儿孙子进程持有管道）
     job.terminate(0);

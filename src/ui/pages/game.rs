@@ -782,9 +782,12 @@ impl Render for GamePage {
                                     "刷新数据"
                                 },
                                 false,
-                                is_refreshing,
+                                is_refreshing || !self.connected,
                             ))
                             .on_click(cx.listener(|page, _, _, cx| {
+                                if !page.connected || page.is_refreshing {
+                                    return;
+                                }
                                 page.trigger_refresh(cx);
                             })),
                     ),

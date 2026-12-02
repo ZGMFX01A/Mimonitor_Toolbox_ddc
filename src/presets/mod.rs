@@ -51,6 +51,7 @@ pub const PICTURE_PRESET_SETTINGS_KEYS: &[&str] = &[
 
 /// 画面预设抓取时覆盖的 JNI 键 (代表硬件底层真实生效寄存器)
 pub const PICTURE_PRESET_JNI_KEYS: &[&str] = &[
+    "g_video__picture_mode",
     "g_disp__disp_back_light",
     "g_video__vid_gamut_mapping_mode",
     "g_video__clr_temp",
@@ -287,9 +288,18 @@ pub fn capture_hardware_snapshot(
             )));
         }
 
-        // 背光：JNI 是真实生效值
+        // 画面模式：以 MTK 底层实时寄存器为准
+        if let Some(&mode) = jni_vals.get("g_video__picture_mode") {
+            if mode >= 0 {
+                map.insert(
+                    "picture_mode".to_string(),
+                    serde_json::Value::Number(mode.into()),
+                );
+            }
+        }
+        // 背光：JNI 是真实生效值（校验 1..=100 与 apply_preset_values 范围保持一致）
         if let Some(&b) = jni_vals.get("g_disp__disp_back_light") {
-            if b >= 0 {
+            if (1..=100).contains(&b) {
                 map.insert(
                     "picture_backlight".to_string(),
                     serde_json::Value::Number(b.into()),
@@ -977,11 +987,12 @@ mod tests {
         assert!(!is_hdr_tone_mapping_picture_mode(10));
         assert!(!is_hdr_tone_mapping_picture_mode(9));
 
-        // HDR 及 Dolby 模式判定为支持 HDR tone mapping
-        assert!(is_hdr_tone_mapping_picture_mode(11));
-        assert!(is_hdr_tone_mapping_picture_mode(15));
-        assert!(is_hdr_tone_mapping_picture_mode(22));
-        assert!(is_hdr_tone_mapping_picture_mode(29));
+        // HDR 及 Dolby 模式（MTK 底层编号）判定为支持 HDR tone mapping
+        assert!(is_hdr_tone_mapping_picture_mode(15)); // HDR 标准
+        assert!(is_hdr_tone_mapping_picture_mode(16)); // HDR 游戏
+        assert!(is_hdr_tone_mapping_picture_mode(18)); // HDR 标准/显示器
+        assert!(is_hdr_tone_mapping_picture_mode(25)); // HDR 游戏 FPS
+        assert!(is_hdr_tone_mapping_picture_mode(59)); // Dolby Vision 明亮
     }
 
     #[test]

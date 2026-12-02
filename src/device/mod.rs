@@ -15,9 +15,11 @@ pub use mode_4k::{
     enable_4k_ui, query_ui_resolution, reset_ui_resolution, set_1080p_ui, UiResolutionInfo,
 };
 pub use picture::{
-    get_picture_scene_name, is_game_picture_mode, is_hdr_tone_mapping_picture_mode, set_backlight,
-    set_color_gains, set_color_space, set_color_temp, set_hdr_tone_mapping, set_light_sensor,
-    set_local_dimming, set_picture_mode, set_plain_setting, PictureParameters,
+    get_picture_scene_name, is_game_picture_mode, is_hdr_picture_mode,
+    is_hdr_tone_mapping_picture_mode, is_movie_picture_mode, is_standard_picture_mode,
+    set_backlight, set_color_gains, set_color_space, set_color_temp, set_hdr_tone_mapping,
+    set_light_sensor, set_local_dimming, set_picture_mode, set_plain_setting, PictureModePreset,
+    PictureParameters,
 };
 pub use remote::{send_keyevent, send_raw_keycode, RemoteKey};
 pub use source::{get_current_source, switch_source, VideoSource};

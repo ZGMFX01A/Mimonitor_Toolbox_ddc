@@ -169,6 +169,13 @@ pub enum AppCommand {
         action: actions::ToolAction,
         generation: u64,
     },
+    /// 自动更新控制指令（由常驻后台进程独占执行）
+    CheckUpdate,
+    DownloadUpdate,
+    CancelUpdate,
+    InstallUpdate,
+    OpenUpdateDir,
+    MarkReleaseNotesSeen(String),
     Shutdown,
 }
 
@@ -348,6 +355,8 @@ pub enum AppEvent {
         params: crate::device::game::GameParameters,
         generation: u64,
     },
+    /// 自动更新状态快照同步事件
+    UpdateStateChanged(crate::update::UpdateSnapshot),
 }
 
 pub mod actions;

@@ -28,6 +28,8 @@ pub struct ToolsPage {
     scan_inputs: Vec<Entity<TextInput>>,
     hotkey_form: Entity<super::hotkeys::HotkeyForm>,
     seconds: Entity<TextInput>,
+    update_mirrors_input: Entity<TextInput>,
+    update_snapshot: crate::update::UpdateSnapshot,
     terminal_expanded: bool,
 }
 pub fn save_patch(bus: Arc<MessageBus>, patch: HashMap<String, serde_json::Value>) {
@@ -72,6 +74,13 @@ impl ToolsPage {
                 config.hotkey_countdown_seconds.to_string(),
             )
         });
+        let update_mirrors_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "HTTPS 加速镜像前缀，逗号分隔（留空仅直连 GitHub）",
+                config.update_mirrors.join(","),
+            )
+        });
         Self {
             desktop_state: None,
             desktop_error: None,
@@ -91,6 +100,8 @@ impl ToolsPage {
             scan_inputs,
             hotkey_form,
             seconds,
+            update_mirrors_input,
+            update_snapshot: crate::update::UpdateSnapshot::default(),
             terminal_expanded: false,
         }
     }
@@ -158,6 +169,14 @@ impl ToolsPage {
         self.config = config;
         cx.notify();
     }
+    pub fn set_update_snapshot(
+        &mut self,
+        snapshot: crate::update::UpdateSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_snapshot = snapshot;
+        cx.notify();
+    }
     pub fn set_guardian(
         &mut self,
         status: crate::device::guardian::GuardianStatus,
@@ -193,6 +212,463 @@ impl ToolsPage {
         save_patch(self.bus.clone(), HashMap::from([(key.to_string(), value)]));
     }
 }
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+impl ToolsPage {
+    fn render_update_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::update::Status;
+
+        let snap = &self.update_snapshot;
+        let auto_update = self.config.auto_update;
+        let show_notes = self.config.show_release_notes_on_update;
+
+        let (status_text, status_bg, status_fg) = match &snap.status {
+            Status::Idle => (
+                "待检查".to_string(),
+                ThemeColors::BG_BUTTON(),
+                ThemeColors::TEXT_SECONDARY(),
+            ),
+            Status::Checking => (
+                "正在检查更新...".to_string(),
+                ThemeColors::BG_BUTTON(),
+                ThemeColors::ACCENT_CYAN(),
+            ),
+            Status::Current => (
+                "已是最新版本".to_string(),
+                ThemeColors::STATUS_SUCCESS_BG(),
+                ThemeColors::STATUS_SUCCESS(),
+            ),
+            Status::Available(ver) => (
+                format!("发现新版本 v{ver}"),
+                ThemeColors::STATUS_WARNING_BG(),
+                ThemeColors::STATUS_WARNING(),
+            ),
+            Status::Downloading(done, total) => {
+                let pct = if *total > 0 {
+                    ((*done as f64 / *total as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                (
+                    format!("正在下载 {:.0}%", pct),
+                    ThemeColors::BG_BUTTON(),
+                    ThemeColors::ACCENT_CYAN(),
+                )
+            }
+            Status::Ready(ver) => (
+                format!("v{ver} 已校验就绪"),
+                ThemeColors::STATUS_SUCCESS_BG(),
+                ThemeColors::STATUS_SUCCESS(),
+            ),
+            Status::Cancelled => (
+                "已取消".to_string(),
+                ThemeColors::BG_BUTTON(),
+                ThemeColors::TEXT_MUTED(),
+            ),
+            Status::Error(_) => (
+                "更新未完成".to_string(),
+                ThemeColors::STATUS_ERROR_BG(),
+                ThemeColors::STATUS_ERROR(),
+            ),
+        };
+
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .flex_shrink_0()
+            .items_center()
+            .min_h(gpui::px(32.0))
+            .gap_2();
+
+        match &snap.status {
+            Status::Idle | Status::Current | Status::Cancelled | Status::Error(_) => {
+                actions = actions.child(
+                    option_button("检查更新", true, false)
+                        .id("update-check")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            let _ = this.bus.cmd_sender.send(AppCommand::CheckUpdate);
+                        })),
+                );
+            }
+            Status::Checking => {
+                actions = actions.child(
+                    option_button("取消检查", false, false)
+                        .id("update-cancel-check")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            let _ = this.bus.cmd_sender.send(AppCommand::CancelUpdate);
+                        })),
+                );
+            }
+            Status::Available(ver) => {
+                let release_url = crate::update::release_page_url(ver);
+                actions = actions
+                    .child(
+                        option_button("下载更新", true, false)
+                            .id("update-download")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                let _ = this.bus.cmd_sender.send(AppCommand::DownloadUpdate);
+                            })),
+                    )
+                    .child(
+                        option_button("重新检查", false, false)
+                            .id("update-recheck")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                let _ = this.bus.cmd_sender.send(AppCommand::CheckUpdate);
+                            })),
+                    )
+                    .child(
+                        option_button("查看发布页", false, false)
+                            .id("update-release-page")
+                            .on_click(move |_, _, cx| {
+                                cx.open_url(&release_url);
+                            }),
+                    );
+            }
+            Status::Downloading(_, _) => {
+                actions = actions.child(
+                    option_button("取消下载", false, false)
+                        .id("update-cancel-download")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            let _ = this.bus.cmd_sender.send(AppCommand::CancelUpdate);
+                        })),
+                );
+            }
+            Status::Ready(_) => {
+                actions = actions
+                    .child(
+                        option_button("立即重启并安装", true, false)
+                            .id("update-install-now")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                let _ = this.bus.cmd_sender.send(AppCommand::InstallUpdate);
+                            })),
+                    )
+                    .child(
+                        option_button("打开下载目录", false, false)
+                            .id("update-open-dir")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                let _ = this.bus.cmd_sender.send(AppCommand::OpenUpdateDir);
+                            })),
+                    );
+            }
+        }
+
+        actions = actions.child(
+            option_button("前往 Releases", false, false)
+                .id("update-repo-releases")
+                .on_click(|_, _, cx| {
+                    cx.open_url(&crate::update::repo_releases_url());
+                }),
+        );
+
+        let toggles = div()
+            .flex()
+            .flex_wrap()
+            .flex_shrink_0()
+            .items_center()
+            .min_h(gpui::px(32.0))
+            .gap_2()
+            .child(
+                option_button(
+                    if auto_update {
+                        "自动更新：开"
+                    } else {
+                        "自动更新：关"
+                    },
+                    auto_update,
+                    false,
+                )
+                .id("toggle-auto-update")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.save("auto_update", serde_json::json!(!auto_update));
+                })),
+            )
+            .child(
+                option_button(
+                    if show_notes {
+                        "更新后显示说明：开"
+                    } else {
+                        "更新后显示说明：关"
+                    },
+                    show_notes,
+                    false,
+                )
+                .id("toggle-update-notes")
+                .on_click(cx.listener(move |this, _, _, _| {
+                    this.save(
+                        "show_release_notes_on_update",
+                        serde_json::json!(!show_notes),
+                    );
+                })),
+            );
+
+        let mut card = crate::ui::navigation::emphasis(card_container(), cx, "auto-update")
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(ThemeColors::TEXT_PRIMARY()))
+                                    .child("自动更新"),
+                            )
+                            .child(badge(
+                                format!("当前 v{}", snap.current_version),
+                                ThemeColors::BG_BUTTON(),
+                                ThemeColors::TEXT_SECONDARY(),
+                            )),
+                    )
+                    .child(badge(status_text, status_bg, status_fg)),
+            )
+            .child(toggles)
+            .child(actions);
+
+        // 下载中进度条与速率展示
+        if let Status::Downloading(done, total) = &snap.status {
+            let ratio = if *total > 0 {
+                (*done as f32 / *total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let speed_text = if snap.bytes_per_sec > 0 {
+                format!(" · {}/s", format_bytes(snap.bytes_per_sec))
+            } else {
+                String::new()
+            };
+            let total_text = if *total > 0 {
+                format_bytes(*total)
+            } else {
+                "未知".to_string()
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w_full()
+                            .h(gpui::px(6.0))
+                            .rounded_full()
+                            .bg(gpui::rgb(ThemeColors::BG_TRACK()))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(ratio))
+                                    .bg(gpui::rgb(ThemeColors::ACCENT_CYAN())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(gpui::rgb(ThemeColors::TEXT_SECONDARY()))
+                            .child(format!(
+                                "{} / {}{}",
+                                format_bytes(*done),
+                                total_text,
+                                speed_text
+                            )),
+                    ),
+            );
+        }
+
+        // 错误提示详情
+        if let Status::Error(failure) = &snap.status {
+            let detail = snap
+                .error_detail
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|d| format!("{}（{}）", failure.label(), d))
+                .unwrap_or_else(|| failure.label().to_string());
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(gpui::rgb(ThemeColors::STATUS_ERROR()))
+                    .child(detail),
+            );
+        } else if !snap.key_configured {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(gpui::rgb(ThemeColors::TEXT_MUTED()))
+                    .child("提示：当前为未内置签名公钥的本地开发构建；正式 Release 构建将自动启用 Ed25519 验签更新。"),
+            );
+        }
+
+        // 新版本发布说明预览
+        if !snap.release_notes.trim().is_empty()
+            && matches!(
+                snap.status,
+                Status::Available(_) | Status::Downloading(_, _) | Status::Ready(_)
+            )
+        {
+            let size_hint = if snap.release_size > 0 {
+                format!("更新说明（安装包大小 {}）", format_bytes(snap.release_size))
+            } else {
+                "更新说明".to_string()
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .rounded_md()
+                    .bg(gpui::rgb(ThemeColors::BG_ROOT()))
+                    .border_1()
+                    .border_color(gpui::rgb(ThemeColors::BORDER()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::rgb(ThemeColors::TEXT_SECONDARY()))
+                            .child(size_hint),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(gpui::rgb(ThemeColors::TEXT_PRIMARY()))
+                            .child(snap.release_notes.clone()),
+                    ),
+            );
+        }
+
+        // 刚完成自动更新后的本次版本说明提示
+        if let Some(installed) = &snap.installed_release_notes {
+            let ver = installed.version.clone();
+            let text = if installed.has_content() {
+                installed.display_text().to_string()
+            } else {
+                "正在获取本次更新说明，或点击“前往 Releases”查看完整变更日志。".to_string()
+            };
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1_5()
+                    .p_2()
+                    .rounded_md()
+                    .bg(gpui::rgb(ThemeColors::STATUS_SUCCESS_BG()))
+                    .border_1()
+                    .border_color(gpui::rgb(ThemeColors::STATUS_SUCCESS()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(ThemeColors::STATUS_SUCCESS()))
+                                    .child(format!("已更新到 v{ver} · 本次更新内容")),
+                            )
+                            .child(
+                                option_button("知道了", false, false)
+                                    .id("update-notes-dismiss")
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let _ = this.bus.cmd_sender.send(
+                                            AppCommand::MarkReleaseNotesSeen(ver.clone()),
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(gpui::rgb(ThemeColors::TEXT_PRIMARY()))
+                            .child(text),
+                    ),
+            );
+        }
+
+        // HTTPS 镜像加速配置（镜像仅作不可信字节传输，仍执行 Ed25519 + SHA-256 严格验签）
+        card.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .pt_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(gpui::rgb(ThemeColors::TEXT_SECONDARY()))
+                        .child("更新加速镜像（HTTPS 前缀，逗号分隔；留空则仅直连 GitHub）"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(gpui::px(32.0))
+                                .child(self.update_mirrors_input.clone()),
+                        )
+                        .child(
+                            option_button("保存镜像", false, false)
+                                .id("save-update-mirrors")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let raw = this.update_mirrors_input.read(cx).text().to_string();
+                                    let mut normalized = Vec::new();
+                                    for item in raw
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .take(3)
+                                    {
+                                        match crate::update::normalize_mirror_prefix(item) {
+                                            Ok(prefix) => {
+                                                if !normalized.contains(&prefix) {
+                                                    normalized.push(prefix);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let _ = this.bus.event_sender.send(
+                                                    AppEvent::ToastNotification {
+                                                        message: format!("镜像地址无效：{err}"),
+                                                        is_error: true,
+                                                    },
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    this.save("update_mirrors", serde_json::json!(normalized));
+                                    let _ = this.bus.event_sender.send(
+                                        AppEvent::ToastNotification {
+                                            message: "更新镜像配置已保存".into(),
+                                            is_error: false,
+                                        },
+                                    );
+                                })),
+                        ),
+                ),
+        )
+    }
+}
+
 impl Render for ToolsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let section = crate::ui::navigation::section(cx, crate::ui::navigation::TOOLS);
@@ -598,9 +1074,12 @@ impl Render for ToolsPage {
                                         .id("install-apk")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !disabled {
-                                                this.confirmation = Some(ToolAction::InstallApk(
-                                                    this.apk_input.read(cx).text().to_string(),
-                                                ));
+                                                let path = this.apk_input.read(cx).text().trim().to_string();
+                                                if path.is_empty() {
+                                                    this.report = "请先选择或输入 APK 文件路径".into();
+                                                } else {
+                                                    this.confirmation = Some(ToolAction::InstallApk(path));
+                                                }
                                                 cx.notify();
                                             }
                                         })),
@@ -684,7 +1163,9 @@ impl Render for ToolsPage {
                 option_button(label, active, false)
                     .id(SharedString::from(format!("close-{label}")))
                     .on_click(cx.listener(move |this, _, _, _| {
-                        this.save("close_behavior", serde_json::to_value(behavior).unwrap());
+                        if let Ok(val) = serde_json::to_value(behavior) {
+                            this.save("close_behavior", val);
+                        }
                     })),
             );
         }
@@ -1168,7 +1649,9 @@ impl Render for ToolsPage {
             .when(section == "device", |d| d.child(desktop).child(guardian))
             .when(section == "device" || self.confirmation.is_some(), |d| d.child(device))
             .when(section == "debug", |d| d.child(extras).child(logs))
-            .when(section == "preferences", |d| d.child(settings))
+            .when(section == "preferences", |d| {
+                d.child(settings).child(self.render_update_card(cx))
+            })
             .when(section == "scan", |d| d.child(scanning))
             .when(section == "hdr", |d| d.child(hdr))
             .when(section == "keys", |d| d.child(keys))

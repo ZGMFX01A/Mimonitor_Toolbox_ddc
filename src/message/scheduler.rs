@@ -30,7 +30,7 @@ impl PresetDeviceExecutor for Offline {
 }
 pub(super) struct SchedulerEngine {
     state: AutoTaskScheduler,
-    last: Instant,
+    last: Option<Instant>,
     generation: u64,
     identity: Option<DeviceIdentity>,
 }
@@ -94,7 +94,7 @@ impl SchedulerEngine {
         }
         Self {
             state,
-            last: Instant::now() - Duration::from_secs(2),
+            last: None,
             generation: 0,
             identity: None,
         }
@@ -181,14 +181,27 @@ impl SchedulerEngine {
             }
             _ => return false,
         }
-        self.persist(tasks, bus);
-        self.last = Instant::now() - Duration::from_secs(2);
+        self.persist(tasks, bus, true);
+        self.last = None;
         true
     }
-    fn persist(&self, tasks: Vec<config::AutoTaskItem>, bus: &MessageBus) {
+    fn persist(&self, tasks: Vec<config::AutoTaskItem>, bus: &MessageBus, replace_tasks: bool) {
         let recovery = self.state.export_recovery_to_value();
         match config::update_settings(|cfg| {
-            cfg.auto_tasks = tasks;
+            if replace_tasks {
+                cfg.auto_tasks = tasks;
+            } else {
+                // 仅按任务 ID 合并运行时 snapshot 字段，避免在耗时 ADB 期间覆盖用户在 UI 新增/修改的任务
+                let snapshots: std::collections::HashMap<_, _> = tasks
+                    .into_iter()
+                    .map(|t| (t.id, t.snapshot))
+                    .collect();
+                for task in &mut cfg.auto_tasks {
+                    if let Some(snap) = snapshots.get(&task.id) {
+                        task.snapshot = snap.clone();
+                    }
+                }
+            }
             cfg.extra.insert("scheduler_recovery".into(), recovery);
         }) {
             Ok(cfg) => {
@@ -205,10 +218,10 @@ impl SchedulerEngine {
         }
     }
     pub fn tick(&mut self, device: Option<&AdbDevice>, bus: &MessageBus) {
-        if self.last.elapsed() < Duration::from_secs(1) {
+        if self.last.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return;
         }
-        self.last = Instant::now();
+        self.last = Some(Instant::now());
         let cfg = config::load_settings();
         if cfg.auto_tasks.is_empty()
             && self.state.pending_restore.is_none()
@@ -234,7 +247,12 @@ impl SchedulerEngine {
         let time = chrono::Local::now();
         let minute = time.hour() * 60 + time.minute();
         if let Some(adb) = device {
-            if self.identity.is_none() {
+            // 若此前硬件序列号瞬时查询失败为 None，允许在本次 tick 重试获取，避免整段会话安全基线退化
+            if self
+                .identity
+                .as_ref()
+                .is_none_or(|id| id.hardware_serial.is_none())
+            {
                 self.identity = Some(DeviceIdentity::new(
                     adb.serial(),
                     crate::presets::query_hardware_serial(adb),
@@ -275,7 +293,7 @@ impl SchedulerEngine {
             );
         }
         if before != (tasks.clone(), self.state.export_recovery_to_value()) {
-            self.persist(tasks, bus);
+            self.persist(tasks, bus, false);
         }
     }
 }

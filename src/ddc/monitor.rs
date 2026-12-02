@@ -65,23 +65,22 @@ type DropHook = Box<dyn Fn(u32) + Send + Sync>;
 
 /// RAII 保护的物理监视器句柄包装，确保生命周期结束时严格调用 DestroyPhysicalMonitors 释放
 pub struct PhysicalMonitorsGuard {
-    pub count: u32,
-    pub monitors: Vec<PHYSICAL_MONITOR>,
+    monitors: Vec<PHYSICAL_MONITOR>,
     drop_hook: Option<DropHook>,
 }
 
 impl PhysicalMonitorsGuard {
-    pub fn new(count: u32, monitors: Vec<PHYSICAL_MONITOR>) -> Self {
+    pub fn new(count: u32, mut monitors: Vec<PHYSICAL_MONITOR>) -> Self {
+        monitors.truncate(count as usize);
         Self {
-            count,
             monitors,
             drop_hook: None,
         }
     }
 
-    pub fn with_hook(count: u32, monitors: Vec<PHYSICAL_MONITOR>, hook: DropHook) -> Self {
+    pub fn with_hook(count: u32, mut monitors: Vec<PHYSICAL_MONITOR>, hook: DropHook) -> Self {
+        monitors.truncate(count as usize);
         Self {
-            count,
             monitors,
             drop_hook: Some(hook),
         }
@@ -94,12 +93,15 @@ impl PhysicalMonitorsGuard {
 
 impl Drop for PhysicalMonitorsGuard {
     fn drop(&mut self) {
+        let count = self.monitors.len() as u32;
         if let Some(hook) = &self.drop_hook {
-            hook(self.count);
+            // 测试仿真模式仅触发释放钩子，绝不向系统 API 传递伪造句柄
+            hook(count);
+            return;
         }
-        if self.count > 0 && !self.monitors.is_empty() {
+        if !self.monitors.is_empty() {
             unsafe {
-                DestroyPhysicalMonitors(self.count, self.monitors.as_mut_ptr());
+                DestroyPhysicalMonitors(count, self.monitors.as_mut_ptr());
             }
         }
     }
@@ -110,14 +112,22 @@ pub trait DdcHardwareAdapter: Send + Sync {
     fn list_displays(&self) -> Vec<RawDisplayItem>;
     fn get_gdi_monitor(&self, device_name: &str) -> Option<HMONITOR>;
     fn gdi_snapshot(&self) -> Option<HashMap<String, HMONITOR>> { None }
-    fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32>;
-    fn open_physical_monitors(
+    /// # Safety
+    /// 调用方必须确保 `h_mon` 是当前仍有效的 `HMONITOR` 句柄。
+    unsafe fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32>;
+    /// # Safety
+    /// 调用方必须确保 `h_mon` 是当前仍有效的 `HMONITOR` 句柄且 `count` 合法。
+    unsafe fn open_physical_monitors(
         &self,
         h_mon: HMONITOR,
         count: u32,
     ) -> Result<PhysicalMonitorsGuard, String>;
-    fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)>;
-    fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool;
+    /// # Safety
+    /// 调用方必须确保 `handle` 是由 `open_physical_monitors` 返回且尚未释放的有效句柄。
+    unsafe fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)>;
+    /// # Safety
+    /// 调用方必须确保 `handle` 是由 `open_physical_monitors` 返回且尚未释放的有效句柄。
+    unsafe fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool;
 }
 
 fn wide_null_terminated(slice: &[u16]) -> String {
@@ -217,7 +227,7 @@ impl DdcHardwareAdapter for Win32DdcAdapter {
         gdi_map.get(device_name).copied()
     }
 
-    fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
+    unsafe fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
         let mut count: u32 = 0;
         let ok = unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(h_mon, &mut count) };
         if ok != 0 {
@@ -227,7 +237,7 @@ impl DdcHardwareAdapter for Win32DdcAdapter {
         }
     }
 
-    fn open_physical_monitors(
+    unsafe fn open_physical_monitors(
         &self,
         h_mon: HMONITOR,
         count: u32,
@@ -247,7 +257,7 @@ impl DdcHardwareAdapter for Win32DdcAdapter {
         }
     }
 
-    fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
+    unsafe fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
         // 1. 高层 API 尝试 3 次
         let mut min_b: u32 = 0;
         let mut cur_b: u32 = 0;
@@ -258,10 +268,8 @@ impl DdcHardwareAdapter for Win32DdcAdapter {
                 std::thread::sleep(Duration::from_millis(40));
             }
             let ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) };
-            if ok != 0 {
-                if max_b > min_b {
-                    return Some((min_b, cur_b, max_b, false));
-                }
+            if ok != 0 && max_b > min_b {
+                return Some((min_b, cur_b, max_b, false));
             }
         }
 
@@ -282,17 +290,15 @@ impl DdcHardwareAdapter for Win32DdcAdapter {
                     &mut max_vcp,
                 )
             };
-            if ok != 0 {
-                if max_vcp > 0 {
-                    return Some((0, cur_vcp, max_vcp, true));
-                }
+            if ok != 0 && max_vcp > 0 {
+                return Some((0, cur_vcp, max_vcp, true));
             }
         }
 
         None
     }
 
-    fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
+    unsafe fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(50));
@@ -350,12 +356,16 @@ pub fn list_raw_windows_displays() -> Vec<RawDisplayItem> {
     DEFAULT_DDC_ADAPTER.list_displays()
 }
 
-pub fn read_physical_monitor_brightness(handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
-    DEFAULT_DDC_ADAPTER.read_brightness(handle)
+/// # Safety
+/// 调用方必须确保 `handle` 是当前仍有效的物理监视器句柄。
+pub unsafe fn read_physical_monitor_brightness(handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
+    unsafe { DEFAULT_DDC_ADAPTER.read_brightness(handle) }
 }
 
-pub fn write_physical_monitor_brightness(handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
-    DEFAULT_DDC_ADAPTER.write_brightness(handle, raw_val, use_vcp)
+/// # Safety
+/// 调用方必须确保 `handle` 是当前仍有效的物理监视器句柄。
+pub unsafe fn write_physical_monitor_brightness(handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
+    unsafe { DEFAULT_DDC_ADAPTER.write_brightness(handle, raw_val, use_vcp) }
 }
 
 /// 基于抽象适配器枚举所有支持 DDC/CI 的外接显示器（排他过滤小米，单物理屏约束）
@@ -408,7 +418,7 @@ pub fn enumerate_ddc_monitors_with_adapter(
             None => continue,
         };
 
-        let num_phys = adapter.get_physical_monitors_count(h_mon).unwrap_or(0);
+        let num_phys = unsafe { adapter.get_physical_monitors_count(h_mon) }.unwrap_or(0);
         if num_phys != 1 {
             result.push(DdcMonitorInfo {
                 device_id: disp.device_id.clone(),
@@ -425,9 +435,9 @@ pub fn enumerate_ddc_monitors_with_adapter(
             continue;
         }
 
-        if let Ok(guard) = adapter.open_physical_monitors(h_mon, 1) {
+        if let Ok(guard) = unsafe { adapter.open_physical_monitors(h_mon, 1) } {
             if let Some(h_p) = guard.handle(0) {
-                if let Some((min_b, cur_b, max_b, is_vcp)) = adapter.read_brightness(h_p) {
+                if let Some((min_b, cur_b, max_b, is_vcp)) = unsafe { adapter.read_brightness(h_p) } {
                     if max_b > min_b {
                         let pct = normalize_brightness(cur_b, min_b, max_b);
                         let coalescer = get_ddc_device_coalescer(&disp.device_id);
@@ -532,8 +542,7 @@ pub fn verify_and_get_unique_monitor(
             )
         })?;
 
-    let count = adapter
-        .get_physical_monitors_count(h_mon)
+    let count = unsafe { adapter.get_physical_monitors_count(h_mon) }
         .ok_or_else(|| "无法获取物理监视器数量".to_string())?;
 
     if count != 1 {
@@ -543,7 +552,7 @@ pub fn verify_and_get_unique_monitor(
         ));
     }
 
-    let guard = adapter.open_physical_monitors(h_mon, 1)?;
+    let guard = unsafe { adapter.open_physical_monitors(h_mon, 1) }?;
     let h_phys = guard
         .handle(0)
         .ok_or_else(|| "获取物理监视器句柄失败".to_string())?;
@@ -581,13 +590,12 @@ pub fn verify_and_get_unique_monitor(
     if h_mon_after != Some(h_mon) {
         return Err("写前核验二次复核失败: GDI 监视器句柄发生变更，可能发生了热插拔".into());
     }
-    let count_after = adapter.get_physical_monitors_count(h_mon).unwrap_or(0);
+    let count_after = unsafe { adapter.get_physical_monitors_count(h_mon) }.unwrap_or(0);
     if count_after != 1 {
         return Err("写前核验二次复核失败: 物理监视器数量已不再为 1".into());
     }
 
-    let (min_b, _, max_b, is_vcp) = adapter
-        .read_brightness(h_phys)
+    let (min_b, _, max_b, is_vcp) = unsafe { adapter.read_brightness(h_phys) }
         .ok_or_else(|| format!("无法读取显示器 [{}] 亮度极值范围", target.label))?;
 
     if max_b <= min_b {
@@ -622,13 +630,13 @@ fn set_ddc_brightness_verified(
 
     let raw_val = denormalize_brightness(target_pct, min_b, max_b);
 
-    if adapter.write_brightness(h_phys, raw_val, is_vcp) {
+    if unsafe { adapter.write_brightness(h_phys, raw_val, is_vcp) } {
         let mut confirmed = false;
         for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(80));
             }
-            if let Some((lo, actual, hi, _)) = adapter.read_brightness(h_phys) {
+            if let Some((lo, actual, hi, _)) = unsafe { adapter.read_brightness(h_phys) } {
                 if lo == min_b && hi == max_b && actual == raw_val {
                     confirmed = true;
                     break;
@@ -825,11 +833,11 @@ pub mod tests {
             self.gdi_map.get(device_name).copied()
         }
 
-        fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
+        unsafe fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
             self.monitor_counts.get(&h_mon).copied()
         }
 
-        fn open_physical_monitors(
+        unsafe fn open_physical_monitors(
             &self,
             _h_mon: HMONITOR,
             count: u32,
@@ -852,7 +860,7 @@ pub mod tests {
             ))
         }
 
-        fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
+        unsafe fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
             let mut value = self.brightness_data.get(&handle).copied()?;
             if let Some((_, raw, _)) = self
                 .write_history
@@ -866,7 +874,7 @@ pub mod tests {
             Some(value)
         }
 
-        fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
+        unsafe fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
             let mut h = self.write_history.lock();
             h.push((handle, raw_val, use_vcp));
             true
@@ -1048,24 +1056,24 @@ pub mod tests {
                 self.base.get_gdi_monitor(device_name)
             }
 
-            fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
-                self.base.get_physical_monitors_count(h_mon)
+            unsafe fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
+                unsafe { self.base.get_physical_monitors_count(h_mon) }
             }
 
-            fn open_physical_monitors(
+            unsafe fn open_physical_monitors(
                 &self,
                 h_mon: HMONITOR,
                 count: u32,
             ) -> Result<PhysicalMonitorsGuard, String> {
-                self.base.open_physical_monitors(h_mon, count)
+                unsafe { self.base.open_physical_monitors(h_mon, count) }
             }
 
-            fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
-                self.base.read_brightness(handle)
+            unsafe fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
+                unsafe { self.base.read_brightness(handle) }
             }
 
-            fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
-                self.base.write_brightness(handle, raw_val, use_vcp)
+            unsafe fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
+                unsafe { self.base.write_brightness(handle, raw_val, use_vcp) }
             }
         }
 
@@ -1132,24 +1140,24 @@ pub mod tests {
             self.base.get_gdi_monitor(device_name)
         }
 
-        fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
-            self.base.get_physical_monitors_count(h_mon)
+        unsafe fn get_physical_monitors_count(&self, h_mon: HMONITOR) -> Option<u32> {
+            unsafe { self.base.get_physical_monitors_count(h_mon) }
         }
 
-        fn open_physical_monitors(
+        unsafe fn open_physical_monitors(
             &self,
             h_mon: HMONITOR,
             count: u32,
         ) -> Result<PhysicalMonitorsGuard, String> {
-            self.base.open_physical_monitors(h_mon, count)
+            unsafe { self.base.open_physical_monitors(h_mon, count) }
         }
 
-        fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
-            self.base.read_brightness(handle)
+        unsafe fn read_brightness(&self, handle: HANDLE) -> Option<(u32, u32, u32, bool)> {
+            unsafe { self.base.read_brightness(handle) }
         }
 
-        fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
-            self.base.write_brightness(handle, raw_val, use_vcp)
+        unsafe fn write_brightness(&self, handle: HANDLE, raw_val: u32, use_vcp: bool) -> bool {
+            unsafe { self.base.write_brightness(handle, raw_val, use_vcp) }
         }
     }
 

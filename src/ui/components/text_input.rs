@@ -89,9 +89,43 @@ impl TextInput {
         self.content = text.into();
         let len = self.content.len();
         self.selected_range = len..len;
+        self.selection_reversed = false;
         self.marked_range = None;
+        self.last_layout = None;
+        self.is_selecting = false;
         self.horizontal_offset = px(0.0);
         cx.notify();
+    }
+
+    fn clamp_char_boundary(&self, offset: usize) -> usize {
+        let mut idx = offset.min(self.content.len());
+        while idx > 0 && !self.content.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    fn safe_range(&self, range: &Range<usize>) -> Range<usize> {
+        let start = self.clamp_char_boundary(range.start);
+        let end = self.clamp_char_boundary(range.end);
+        if start <= end {
+            start..end
+        } else {
+            end..start
+        }
+    }
+
+    fn offset_from_utf16_in_str(text: &str, offset_utf16: usize) -> usize {
+        let mut utf8_offset = 0;
+        let mut utf16_count = 0;
+        for ch in text.chars() {
+            if utf16_count >= offset_utf16 {
+                break;
+            }
+            utf16_count += ch.len_utf16();
+            utf8_offset += ch.len_utf8();
+        }
+        utf8_offset
     }
 
     fn notify_change(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -183,17 +217,19 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        let range = self.safe_range(&self.selected_range);
+        if !range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[range].to_string(),
             ));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        let range = self.safe_range(&self.selected_range);
+        if !range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
+                self.content[range].to_string(),
             ));
             self.replace_text_in_range(None, "", window, cx);
         }
@@ -301,7 +337,7 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.range_from_utf16(&range_utf16);
+        let range = self.safe_range(&self.range_from_utf16(&range_utf16));
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.content[range].to_string())
     }
@@ -345,13 +381,17 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len());
+        let range = self.safe_range(&range);
+        let start = range.start;
+        let end = range.end;
 
         self.content = (self.content[0..start].to_owned() + new_text + &self.content[end..]).into();
         let new_cursor = start + new_text.len();
         self.selected_range = new_cursor..new_cursor;
+        self.selection_reversed = false;
         self.marked_range.take();
+        self.last_layout = None;
+        self.is_selecting = false;
         self.notify_change(window, cx);
         cx.notify();
     }
@@ -370,8 +410,9 @@ impl EntityInputHandler for TextInput {
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
 
-        let start = range.start.min(self.content.len());
-        let end = range.end.min(self.content.len());
+        let range = self.safe_range(&range);
+        let start = range.start;
+        let end = range.end;
 
         self.content = (self.content[0..start].to_owned() + new_text + &self.content[end..]).into();
         if !new_text.is_empty() {
@@ -380,11 +421,19 @@ impl EntityInputHandler for TextInput {
             self.marked_range = None;
         }
 
+        // new_selected_range_utf16 是相对于 new_text 的 UTF-16 偏移，必须基于 new_text 换算再加 start，
+        // 避免输入框前缀存在中文等多字节 UTF-8 字符时发生越界或落入非字符边界导致 Panic
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + start..new_range.end + start)
+            .map(|range_utf16| {
+                let rel_start = Self::offset_from_utf16_in_str(new_text, range_utf16.start);
+                let rel_end = Self::offset_from_utf16_in_str(new_text, range_utf16.end);
+                self.safe_range(&(start + rel_start..start + rel_end))
+            })
             .unwrap_or_else(|| start + new_text.len()..start + new_text.len());
+        self.selection_reversed = false;
+        self.last_layout = None;
+        self.is_selecting = false;
 
         self.notify_change(window, cx);
         cx.notify();
@@ -509,7 +558,7 @@ impl Element for TextElement {
                     ..run.clone()
                 },
                 TextRun {
-                    len: marked_range.end - marked_range.start,
+                    len: marked_range.end.saturating_sub(marked_range.start),
                     underline: Some(UnderlineStyle {
                         color: Some(run.color),
                         thickness: px(1.0),
@@ -518,7 +567,7 @@ impl Element for TextElement {
                     ..run.clone()
                 },
                 TextRun {
-                    len: display_text.len() - marked_range.end,
+                    len: display_text.len().saturating_sub(marked_range.end),
                     ..run
                 },
             ]
@@ -597,13 +646,20 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        let line = prepaint.line.take().unwrap();
+        let Some(line) = prepaint.line.take() else {
+            return;
+        };
         let horizontal_offset = prepaint.horizontal_offset;
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
             if let Some(selection) = prepaint.selection.take() {
                 window.paint_quad(selection);
             }
-            line.paint(point(bounds.left() - horizontal_offset, bounds.top()), window.line_height(), window, cx).unwrap();
+            let _ = line.paint(
+                point(bounds.left() - horizontal_offset, bounds.top()),
+                window.line_height(),
+                window,
+                cx,
+            );
             if focus_handle.is_focused(window) {
                 if let Some(cursor) = prepaint.cursor.take() { window.paint_quad(cursor); }
             }
@@ -692,4 +748,22 @@ pub fn bind_text_input_keys(cx: &mut App) {
         KeyBinding::new("home", Home, Some("TextInput")),
         KeyBinding::new("end", End, Some("TextInput")),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_offset_conversion_respects_multibyte_utf8_boundaries() {
+        // 中文 2 个字 (6 bytes, 2 UTF-16 code units) + ASCII + Emoji (4 bytes, 2 UTF-16 code units)
+        let s = "屏幕a😀";
+        assert_eq!(TextInput::offset_from_utf16_in_str(s, 0), 0);
+        assert_eq!(TextInput::offset_from_utf16_in_str(s, 1), 3);
+        assert_eq!(TextInput::offset_from_utf16_in_str(s, 2), 6);
+        assert_eq!(TextInput::offset_from_utf16_in_str(s, 3), 7);
+        assert_eq!(TextInput::offset_from_utf16_in_str(s, 5), s.len());
+        // 越界 UTF-16 偏移必须安全钳制到字符串末尾且不 panic
+        assert_eq!(TextInput::offset_from_utf16_in_str(s, 99), s.len());
+    }
 }

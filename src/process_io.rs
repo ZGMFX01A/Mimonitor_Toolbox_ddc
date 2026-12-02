@@ -25,14 +25,21 @@ use windows::{
 };
 
 static NULL_STDIO: std::sync::OnceLock<File> = std::sync::OnceLock::new();
+static UI_PIPES_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The inherited endpoints are duplicated with inheritance disabled, then
 /// removed from global stdio. Libraries and future Command::spawn helpers can
 /// neither corrupt the protocol nor keep an endpoint open after the UI exits.
 pub(crate) fn take_ui_pipes() -> io::Result<(File, File)> {
+    if UI_PIPES_TAKEN.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Err(io::Error::other("UI 进程 stdio 管道已接管，禁止重复调用"));
+    }
     unsafe {
         let input = GetStdHandle(STD_INPUT_HANDLE).map_err(io::Error::other)?;
         let output = GetStdHandle(STD_OUTPUT_HANDLE).map_err(io::Error::other)?;
+        if input.is_invalid() || input.0.is_null() || output.is_invalid() || output.0.is_null() {
+            return Err(io::Error::other("未获取到有效的 UI IPC 标准管道句柄"));
+        }
         let duplicate = |handle: HANDLE| -> io::Result<File> {
             let mut private = HANDLE::default();
             DuplicateHandle(
@@ -54,23 +61,42 @@ pub(crate) fn take_ui_pipes() -> io::Result<(File, File)> {
             let _ = NULL_STDIO.set(null);
         }
         let null = NULL_STDIO.get().expect("NUL stdio initialized");
-        SetStdHandle(STD_INPUT_HANDLE, HANDLE(null.as_raw_handle())).map_err(io::Error::other)?;
-        SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(null.as_raw_handle())).map_err(io::Error::other)?;
-        CloseHandle(input).map_err(io::Error::other)?;
-        if output != input {
-            CloseHandle(output).map_err(io::Error::other)?;
-        }
+        let set_in = SetStdHandle(STD_INPUT_HANDLE, HANDLE(null.as_raw_handle())).map_err(io::Error::other);
+        let set_out = SetStdHandle(STD_OUTPUT_HANDLE, HANDLE(null.as_raw_handle())).map_err(io::Error::other);
+        let close_in = CloseHandle(input).map_err(io::Error::other);
+        let close_out = if output != input {
+            CloseHandle(output).map_err(io::Error::other)
+        } else {
+            Ok(())
+        };
+        set_in?;
+        set_out?;
+        close_in?;
+        close_out?;
         Ok((private_input, private_output))
     }
 }
 
-fn wide(value: &OsStr) -> Vec<u16> {
-    value.encode_wide().chain(Some(0)).collect()
+fn wide(value: &OsStr) -> Result<Vec<u16>, String> {
+    let units: Vec<u16> = value.encode_wide().collect();
+    if units.contains(&0) {
+        return Err("参数包含非法的 NUL 字符".into());
+    }
+    let mut out = Vec::with_capacity(units.len() + 1);
+    out.extend(units);
+    out.push(0);
+    Ok(out)
 }
 
-fn environment(overrides: &[(&str, OsString)]) -> Vec<u16> {
+fn environment(overrides: &[(&str, OsString)]) -> Result<Vec<u16>, String> {
     let mut vars: Vec<_> = std::env::vars_os().collect();
     for (key, value) in overrides {
+        if key.is_empty() || key.contains('\0') || key.contains('=') {
+            return Err("环境变量名称非法".into());
+        }
+        if value.encode_wide().any(|u| u == 0) {
+            return Err("环境变量值包含非法的 NUL 字符".into());
+        }
         vars.retain(|(old, _)| !old.to_string_lossy().eq_ignore_ascii_case(key));
         vars.push((OsString::from(key), value.clone()));
     }
@@ -85,16 +111,21 @@ fn environment(overrides: &[(&str, OsString)]) -> Vec<u16> {
     });
     let mut block = Vec::new();
     for (key, value) in vars {
-        block.extend(key.encode_wide());
+        let key_units: Vec<u16> = key.encode_wide().collect();
+        let val_units: Vec<u16> = value.encode_wide().collect();
+        if key_units.contains(&0) || val_units.contains(&0) {
+            continue;
+        }
+        block.extend(key_units);
         block.push('=' as u16);
-        block.extend(value.encode_wide());
+        block.extend(val_units);
         block.push(0);
     }
     if block.is_empty() {
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 fn create_console(
@@ -104,10 +135,10 @@ fn create_console(
     overrides: &[(&str, OsString)],
     hidden: bool,
 ) -> Result<PROCESS_INFORMATION, String> {
-    let executable = wide(executable.as_os_str());
-    let mut line = wide(OsStr::new(command_line));
-    let directory = wide(directory.as_os_str());
-    let environment = environment(overrides);
+    let executable = wide(executable.as_os_str())?;
+    let mut line = wide(OsStr::new(command_line))?;
+    let directory = wide(directory.as_os_str())?;
+    let environment = environment(overrides)?;
     let mut startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -137,31 +168,46 @@ fn create_console(
     Ok(process)
 }
 
+/// 校验 ADB 设备序列号，仅允许安全的 `host:port` 或字母数字序列号，防止 cmd.exe 命令注入
+fn is_safe_adb_serial(serial: &str) -> bool {
+    !serial.is_empty()
+        && serial.len() <= 128
+        && serial
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'-' | b'_'))
+}
+
 pub(crate) fn open_adb_console(adb: &Path, serial: &str, shell: bool) -> Result<(), String> {
     let directory = adb.parent().ok_or("ADB 所在目录无效")?;
+    let adb_str = adb.to_string_lossy();
+    if adb_str.contains('"') || adb_str.contains('\r') || adb_str.contains('\n') || adb_str.contains('\0') {
+        return Err("ADB 可执行文件路径包含非法字符".into());
+    }
+    if shell && !is_safe_adb_serial(serial) {
+        return Err("设备序列号格式非法，已拒绝打开 ADB Shell".into());
+    }
     let executable = std::path::PathBuf::from(
         std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
     )
     .join("System32/cmd.exe");
-    let script = if shell {
-        r#""%MIMONITOR_ADB_BIN%" -P %MIMONITOR_ADB_PORT% -s %MIMONITOR_ADB_SERIAL% shell"#
+    let port = crate::adb::get_adb_server_port();
+    let process = if shell {
+        // 直接启动 adb.exe 进入交互式 shell，避免 cmd.exe /k 展开环境变量触发命令注入
+        let cmd_line = format!("\"{}\" -P {} -s {} shell", adb_str, port, serial);
+        create_console(adb, &cmd_line, directory, &[], false)?
     } else {
-        r#"doskey adb=adb.exe -P %MIMONITOR_ADB_PORT% $*"#
+        let script = r#"doskey adb="%MIMONITOR_ADB_BIN%" -P %MIMONITOR_ADB_PORT% $*"#;
+        create_console(
+            &executable,
+            &format!("\"{}\" /k {}", executable.display(), script),
+            directory,
+            &[
+                ("MIMONITOR_ADB_BIN", adb.as_os_str().to_os_string()),
+                ("MIMONITOR_ADB_PORT", port.to_string().into()),
+            ],
+            false,
+        )?
     };
-    let process = create_console(
-        &executable,
-        &format!("\"{}\" /k {}", executable.display(), script),
-        directory,
-        &[
-            ("MIMONITOR_ADB_BIN", adb.as_os_str().to_os_string()),
-            (
-                "MIMONITOR_ADB_PORT",
-                crate::adb::get_adb_server_port().to_string().into(),
-            ),
-            ("MIMONITOR_ADB_SERIAL", serial.into()),
-        ],
-        false,
-    )?;
     unsafe {
         let _ = CloseHandle(process.hThread);
         let _ = CloseHandle(process.hProcess);
@@ -311,5 +357,15 @@ mod tests {
         let report = std::fs::read_to_string(directory.join("console.json")).unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
         assert_eq!(report, "False,False");
+    }
+
+    #[test]
+    fn adb_serial_and_environment_reject_injection_and_nul() {
+        assert!(is_safe_adb_serial("192.168.31.200:5555"));
+        assert!(!is_safe_adb_serial("192.168.31.200:5555 & calc"));
+        assert!(!is_safe_adb_serial("192.168.31.200:5555\"|whoami"));
+        assert!(!is_safe_adb_serial(""));
+        assert!(environment(&[("BAD=KEY", OsString::from("1"))]).is_err());
+        assert!(environment(&[("GOOD_KEY", OsString::from("a\0b"))]).is_err());
     }
 }

@@ -106,11 +106,16 @@ pub fn parse_guardian_status_raw(
     user_state_out: &str,
 ) -> GuardianStatus {
     let pm_trimmed = pm_path_out.trim();
-    let installed = !pm_trimmed.is_empty()
-        && (pm_trimmed.starts_with("package:") || pm_trimmed.contains(GUARDIAN_PACKAGE));
+    let installed = pm_trimmed
+        .lines()
+        .any(|line| line.trim().starts_with("package:"));
 
     let pid_trimmed = pid_out.trim();
-    let pid = if !pid_trimmed.is_empty() && pid_trimmed.chars().any(|c| c.is_ascii_digit()) {
+    let pid = if !pid_trimmed.is_empty()
+        && pid_trimmed
+            .split_whitespace()
+            .all(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
+    {
         Some(pid_trimmed.to_string())
     } else {
         None
@@ -160,21 +165,30 @@ pub fn parse_guardian_status_raw(
     }
 }
 
+/// 校验单个无障碍服务 ComponentName 是否安全合法，防止错误输出或单引号破坏 shell 命令
+fn is_valid_accessibility_component(component: &str) -> bool {
+    !component.is_empty()
+        && component.contains('/')
+        && component
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'$' | b'/' | b'-'))
+}
+
 /// 计算追加后的无障碍辅助服务配置字符串，确保已有服务安全保留不被覆盖
 pub fn compute_updated_accessibility_services(current_services: &str) -> String {
     let trimmed = current_services.trim();
     if trimmed.is_empty() || trimmed == "null" {
-        GUARDIAN_ACCESSIBILITY.to_string()
-    } else {
-        let already_present = trimmed
-            .split(':')
-            .any(|s| s.trim() == GUARDIAN_ACCESSIBILITY);
-        if already_present {
-            trimmed.to_string()
-        } else {
-            format!("{}:{}", trimmed, GUARDIAN_ACCESSIBILITY)
-        }
+        return GUARDIAN_ACCESSIBILITY.to_string();
     }
+    let mut services: Vec<&str> = trimmed
+        .split(':')
+        .map(str::trim)
+        .filter(|s| is_valid_accessibility_component(s))
+        .collect();
+    if !services.contains(&GUARDIAN_ACCESSIBILITY) {
+        services.push(GUARDIAN_ACCESSIBILITY);
+    }
+    services.join(":")
 }
 
 /// 获取本地分发的 adbguardian-signed.apk 路径
@@ -345,7 +359,7 @@ pub fn deploy_guardian(adb: &AdbDevice) -> Result<GuardianDeployReceipt, Guardia
     let grant_out = adb
         .transaction(|| {
             adb.shell(&format!(
-                "pm grant {} android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true",
+                "pm grant {} android.permission.WRITE_SECURE_SETTINGS",
                 GUARDIAN_PACKAGE
             ))
         })
@@ -355,7 +369,10 @@ pub fn deploy_guardian(adb: &AdbDevice) -> Result<GuardianDeployReceipt, Guardia
             install_completed,
         })?;
     let lower_grant = grant_out.to_lowercase();
-    if lower_grant.contains("security exception") || lower_grant.contains("error:") {
+    if lower_grant.contains("securityexception")
+        || lower_grant.contains("security exception")
+        || lower_grant.contains("error:")
+    {
         return Err(GuardianDeployError {
             stage: DeployStage::GrantSecureSettings,
             message: format!("pm grant 输出异常: {}", grant_out.trim()),
@@ -369,7 +386,7 @@ pub fn deploy_guardian(adb: &AdbDevice) -> Result<GuardianDeployReceipt, Guardia
     let whitelist_out = adb
         .transaction(|| {
             adb.shell(&format!(
-                "cmd deviceidle whitelist +{} 2>/dev/null || true",
+                "cmd deviceidle whitelist +{}",
                 GUARDIAN_PACKAGE
             ))
         })
@@ -480,6 +497,32 @@ pub fn deploy_guardian(adb: &AdbDevice) -> Result<GuardianDeployReceipt, Guardia
 /// 返回 GuardianDeployReceipt，同时在失败时保留具体阶段信息
 pub fn install_and_enable_guardian(adb: &AdbDevice) -> Result<GuardianDeployReceipt, AdbError> {
     deploy_guardian(adb).map_err(|e| AdbError::CommandFailed(e.to_string()))
+}
+
+/// Same accessibility merge and start sequence as Python _start_guardian.
+pub fn start_guardian(adb: &AdbDevice) -> Result<(), AdbError> {
+    adb.transaction(|| {
+        let current =
+            adb.shell("settings get secure enabled_accessibility_services 2>/dev/null")?;
+        let services = compute_updated_accessibility_services(&current);
+        adb.shell(&format!(
+            "settings put secure enabled_accessibility_services '{}'",
+            services
+        ))?;
+        adb.shell("settings put secure accessibility_enabled 1")?;
+        adb.shell(&format!(
+            "am start -n {} >/dev/null",
+            GUARDIAN_MAIN_ACTIVITY
+        ))?;
+        adb.shell(&format!(
+            "am broadcast -a {} -p {} >/dev/null",
+            GUARDIAN_ACTION_KEEP_ALIVE, GUARDIAN_PACKAGE
+        ))?;
+        Ok(())
+    })?;
+    // 等待初始化完成放在事务锁之外，避免独占设备锁阻塞其他命令
+    std::thread::sleep(Duration::from_secs(2));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -617,28 +660,33 @@ mod tests {
             assert!(!stage.description().is_empty());
         }
     }
-}
 
-/// Same accessibility merge and start sequence as Python _start_guardian.
-pub fn start_guardian(adb: &AdbDevice) -> Result<(), AdbError> {
-    adb.transaction(|| {
-        let current =
-            adb.shell("settings get secure enabled_accessibility_services 2>/dev/null")?;
-        let services = compute_updated_accessibility_services(&current);
-        adb.shell(&format!(
-            "settings put secure enabled_accessibility_services '{}'",
-            services
-        ))?;
-        adb.shell("settings put secure accessibility_enabled 1")?;
-        adb.shell(&format!(
-            "am start -n {} >/dev/null",
-            GUARDIAN_MAIN_ACTIVITY
-        ))?;
-        adb.shell(&format!(
-            "am broadcast -a {} -p {} >/dev/null",
-            GUARDIAN_ACTION_KEEP_ALIVE, GUARDIAN_PACKAGE
-        ))?;
-        std::thread::sleep(Duration::from_secs(2));
-        Ok(())
-    })
+    #[test]
+    fn test_guardian_injection_and_error_output_filtering() {
+        // 错误文本和含单引号的注入片段必须被过滤，不写入无障碍配置
+        let updated = compute_updated_accessibility_services(
+            "Error: security'; reboot # :com.other/svc.MyService",
+        );
+        assert_eq!(
+            updated,
+            format!("com.other/svc.MyService:{GUARDIAN_ACCESSIBILITY}")
+        );
+
+        // 包含包名的报错与含退出码数字的报错不得误判为 installed / running
+        let status = parse_guardian_status_raw(
+            "Error: package com.example.adbguardian not found",
+            "pidof: not found (127)",
+            "",
+            "1",
+            "1",
+            "5555",
+            "5555",
+            "running",
+            "",
+            "",
+        );
+        assert!(!status.installed);
+        assert!(!status.running);
+        assert!(status.pid.is_none());
+    }
 }

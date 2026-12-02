@@ -1,8 +1,24 @@
 //! One resident backend per Windows user/session, with activation of its UI child.
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::windows::ffi::OsStrExt;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject};
+
+/// 使用跨版本稳定的 FNV-1a 64-bit 哈希，避免 Rust `DefaultHasher` 随工具链升级变化导致单实例双开
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn hash_os_str(mut hash: u64, value: &std::ffi::OsStr) -> u64 {
+    for unit in value.encode_wide() {
+        hash = fnv1a_64_update(hash, &unit.to_le_bytes());
+    }
+    fnv1a_64_update(hash, &[0xff])
+}
 
 struct OwnedHandle(isize);
 impl OwnedHandle {
@@ -23,27 +39,31 @@ fn wide(value: &str) -> Vec<u16> { value.encode_utf16().chain(Some(0)).collect()
 impl Instance {
     /// None means the existing process received the requested activation.
     pub fn acquire(tray: bool, brightness: bool) -> windows::core::Result<Option<Self>> {
-        let mut hash = DefaultHasher::new();
-        std::env::var_os("USERPROFILE").hash(&mut hash);
+        let mut hash: u64 = 0xcbf29ce484222325;
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            hash = hash_os_str(hash, &profile);
+        }
         // Explicit test/portable profiles must not activate the user's real app.
         if let Some(path) = std::env::var_os("MIMONITOR_SETTINGS_PATH") {
-            path.hash(&mut hash);
+            hash = hash_os_str(hash, &path);
         }
-        Self::acquire_named(&format!("Local\\MimonitorToolbox.{:x}", hash.finish()), tray, brightness)
+        Self::acquire_named(&format!("Local\\MimonitorToolbox.{hash:016x}"), tray, brightness)
     }
 
     fn acquire_named(base: &str, tray: bool, brightness: bool) -> windows::core::Result<Option<Self>> {
         unsafe {
+            // 先创建两个命名 Event 再创建 Mutex，防止第二实例在 Mutex 已存在但首实例尚未建好 Event 时丢失激活信号
+            let main_name = wide(&format!("{base}.activate"));
+            let brightness_name = wide(&format!("{base}.brightness"));
+            let main = OwnedHandle(CreateEventW(None, false, false, PCWSTR(main_name.as_ptr()))?.0 as isize);
+            let brightness_event = OwnedHandle(CreateEventW(None, false, false, PCWSTR(brightness_name.as_ptr()))?.0 as isize);
             let name = wide(base);
             let mutex = CreateMutexW(None, false, PCWSTR(name.as_ptr()))?;
             let exists = GetLastError() == ERROR_ALREADY_EXISTS;
-            let mutex = OwnedHandle(mutex.0 as isize);
-            let main_name = wide(&format!("{base}.activate"));
-            let brightness_name = wide(&format!("{base}.brightness"));
             let instance = Self {
-                _mutex: mutex,
-                main: OwnedHandle(CreateEventW(None, false, false, PCWSTR(main_name.as_ptr()))?.0 as isize),
-                brightness: OwnedHandle(CreateEventW(None, false, false, PCWSTR(brightness_name.as_ptr()))?.0 as isize),
+                _mutex: OwnedHandle(mutex.0 as isize),
+                main,
+                brightness: brightness_event,
             };
             if exists {
                 if brightness { SetEvent(instance.brightness.raw())?; }

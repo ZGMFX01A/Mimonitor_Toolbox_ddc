@@ -298,9 +298,9 @@ impl HotkeyKey {
             }
         }
 
-        // 0..9
-        if trimmed.len() == 1 {
-            let ch = trimmed.chars().next().unwrap();
+        // 单字符按键（使用 chars() 而非 UTF-8 字节长度，确保 ↑/↓/←/→ 等 3 字节符号正常解析）
+        let mut chars = trimmed.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
             if ch.is_ascii_digit() {
                 return Some(HotkeyKey::Digit(ch as u8 - b'0'));
             }
@@ -476,5 +476,20 @@ impl HotkeyRegistrationReport {
 
     pub fn is_all_ok(&self) -> bool {
         self.failed_count() == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_unicode_arrow_keys() {
+        assert_eq!(HotkeyKey::parse("↑"), Some(HotkeyKey::ArrowUp));
+        assert_eq!(HotkeyKey::parse("↓"), Some(HotkeyKey::ArrowDown));
+        assert_eq!(HotkeyKey::parse("←"), Some(HotkeyKey::ArrowLeft));
+        assert_eq!(HotkeyKey::parse("→"), Some(HotkeyKey::ArrowRight));
+        assert_eq!(HotkeyKey::parse("+"), Some(HotkeyKey::Plus));
+        assert_eq!(HotkeyKey::parse("-"), Some(HotkeyKey::Minus));
     }
 }

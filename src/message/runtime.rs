@@ -157,7 +157,11 @@ impl Inbox {
                 .unwrap_or_default();
             let remaining = remaining.min(deadline.saturating_duration_since(Instant::now()));
             if remaining.is_zero() || q.iter().any(|e| matches!(e.command,
-                AppCommand::ConnectAdb { .. } | AppCommand::DisconnectAdb | AppCommand::CancelConnection { .. })) {
+                AppCommand::ConnectAdb { .. }
+                | AppCommand::DisconnectAdb
+                | AppCommand::CancelConnection { .. }
+                | AppCommand::Shutdown
+                | AppCommand::CancelHotkey)) {
                 break;
             }
             self.changed.wait_for(&mut q, remaining);
@@ -278,7 +282,8 @@ impl CommandSender {
                 let fresh = Arc::new(AtomicBool::new(false));
                 *slot = Some(fresh.clone());
                 token = Some(fresh);
-                self.active_generation.store(*generation, Ordering::Release);
+                // 单调递增代次，禁止跨进程 IPC 乱序将 active_generation 往回写
+                self.active_generation.advance_to(*generation);
                 self.connect_cancel_token.store(false, Ordering::Release);
             }
             AppCommand::DisconnectAdb | AppCommand::CancelConnection { .. } => {
@@ -526,14 +531,17 @@ impl MessageBus {
         self.cmd_sender.ddc.close();
         self.cmd_sender.scan.close();
         crate::adb::block_adb_spawns();
-        // Join and release owned server resources off the GUI thread. Shared servers are preserved.
+        // 同步有界等待工作线程退出后再清理自启动的 ADB 进程，避免常驻进程退出时分离线程被 OS 强杀遗留孤儿进程
         let workers = std::mem::take(&mut *self.workers.lock());
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
         thread::spawn(move || {
             for worker in workers {
                 let _ = worker.join();
             }
-            crate::adb::cleanup_adb_processes(false);
+            let _ = done_tx.send(());
         });
+        let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        crate::adb::cleanup_adb_processes(false);
     }
     pub fn try_recv_event(&self) -> Option<AppEvent> {
         self.event_receiver.lock().try_recv().ok()
@@ -1180,6 +1188,8 @@ fn execute(
         SetPictureMode { mode, revision, .. } => {
             dev.transaction(|| p::set_picture_mode(dev, *mode))
                 .map_err(fail)?;
+            // 切换画面模式后固件会联动重置背光、控光、色温、对比度等寄存器，等待短时间稳定再触发 UI 全量回读
+            std::thread::sleep(Duration::from_millis(350));
             let _ = tx.send(AppEvent::PictureModeUpdated {
                 mode: *mode,
                 generation: gen,

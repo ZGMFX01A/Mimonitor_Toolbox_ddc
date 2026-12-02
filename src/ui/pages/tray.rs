@@ -47,8 +47,8 @@ impl Render for TrayPage {
                             option_button("上移", false, index == 0)
                                 .id(("tray-up", index))
                                 .on_click(cx.listener(move |this, _, _, _| {
-                                    if index > 0 {
-                                        let mut items = this.config.tray_items.clone();
+                                    let mut items = this.config.tray_items.clone();
+                                    if index > 0 && index < items.len() {
                                         items.swap(index, index - 1);
                                         this.save(items);
                                     }

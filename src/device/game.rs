@@ -180,16 +180,44 @@ pub fn query_game_parameters(adb: &AdbDevice) -> Result<GameParameters, AdbError
     let is_dp = current_source
         .as_deref()
         .and_then(|s| validate_source(s).ok());
-    let (freesync, mode_320) = if let Some(dp) = is_dp {
+    let (freesync, mode_320, jni_pic_mode, jni_game_mode) = if let Some(dp) = is_dp {
         let (fs_key, fs_on) = get_freesync_param_for_source(dp);
         let (hz_key, hz_on, _) = get_320hz_param_for_source(dp);
-        let values = crate::device::jni::jni_batch_get_or_single(adb, &[hz_key, fs_key])?;
+        let values = crate::device::jni::jni_batch_get_or_single(
+            adb,
+            &[
+                hz_key,
+                fs_key,
+                "g_video__picture_mode",
+                "g_video__vid_game_mode",
+            ],
+        )?;
         (
             values.get(fs_key).map(|v| *v == fs_on),
             values.get(hz_key).map(|v| *v == hz_on),
+            values.get("g_video__picture_mode").copied().filter(|&v| v >= 0),
+            values
+                .get("g_video__vid_game_mode")
+                .copied()
+                .filter(|&v| v == 0 || v == 1)
+                .map(|v| v == 1),
         )
     } else {
-        (None, None)
+        let values = crate::device::jni::jni_batch_get_or_single(
+            adb,
+            &["g_video__picture_mode", "g_video__vid_game_mode"],
+        )
+        .unwrap_or_default();
+        (
+            None,
+            None,
+            values.get("g_video__picture_mode").copied().filter(|&v| v >= 0),
+            values
+                .get("g_video__vid_game_mode")
+                .copied()
+                .filter(|&v| v == 0 || v == 1)
+                .map(|v| v == 1),
+        )
     };
 
     let front_sight_index = settings
@@ -241,17 +269,25 @@ pub fn query_game_parameters(adb: &AdbDevice) -> Result<GameParameters, AdbError
         .and_then(|s| s.trim().parse::<u32>().ok())
         .filter(|&v| TIMER_VALUES.contains(&v));
 
-    let picture_mode = settings
-        .get("picture_mode")
-        .cloned()
-        .and_then(|s| s.trim().parse::<i32>().ok());
+    let picture_mode = jni_pic_mode.or_else(|| {
+        settings
+            .get("picture_mode")
+            .cloned()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+    });
+
+    let video_game_mode = jni_game_mode.or_else(|| {
+        settings
+            .get("tv_picture_video_game_mode")
+            .and_then(|s| match s.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            })
+    });
 
     Ok(GameParameters {
-        video_game_mode: settings.get("tv_picture_video_game_mode").and_then(|s| match s.trim() {
-            "1" => Some(true),
-            "0" => Some(false),
-            _ => None,
-        }),
+        video_game_mode,
         freesync,
         mode_320,
         front_sight_index,
@@ -327,9 +363,14 @@ pub fn set_front_sight(adb: &AdbDevice, index: u32, is_game_mode: bool) -> Resul
     adb.put_setting("front_sight_index", &index.to_string())?;
 
     if let Some(mode) = reload_mode {
-        adb.put_setting("picture_mode", "14")?;
+        let temp_standard_mode = if crate::device::picture::is_hdr_picture_mode(mode) {
+            18
+        } else {
+            14
+        };
+        crate::device::picture::set_picture_mode(adb, temp_standard_mode)?;
         std::thread::sleep(std::time::Duration::from_millis(500));
-        adb.put_setting("picture_mode", &mode.to_string())?;
+        crate::device::picture::set_picture_mode(adb, mode)?;
     } else {
         refresh_pq(adb)?;
     }
@@ -424,7 +465,12 @@ pub struct RealGameStepExecutor<'a>(pub &'a AdbDevice, pub bool);
 
 impl<'a> GameStepExecutor for RealGameStepExecutor<'a> {
     fn switch_to_game_mode(&mut self) -> Result<(), AdbError> {
-        self.0.put_setting("picture_mode", "10")
+        let is_hdr = crate::device::jni::jni_batch_get_or_single(self.0, &["g_video__vid_hdr"])
+            .ok()
+            .and_then(|m| m.get("g_video__vid_hdr").copied())
+            .is_some_and(|v| v == 1);
+        let target_mode = crate::device::picture::PictureModePreset::Game.target_mtk_mode(is_hdr);
+        crate::device::picture::set_picture_mode(self.0, target_mode)
     }
 
     fn set_front_sight(&mut self, index: u32) -> Result<(), AdbError> {
@@ -582,9 +628,9 @@ mod tests {
 
     #[test]
     fn game_mode_uses_freesync_hardware_state_when_picture_setting_is_stale() {
-        // 实机：picture_mode=16，但 HDMI FreeSync JNI 值为 3（已开启）。
+        // 实机可能出现非游戏画面编号（如 HDR 标准 15 / SDR 标准 14）但 FreeSync JNI 已开启的场景
         let mut params = GameParameters {
-            picture_mode: Some(16), freesync: Some(true), ..Default::default()
+            picture_mode: Some(15), freesync: Some(true), ..Default::default()
         };
         assert_eq!(params.game_mode_active(), Some(true));
         params.picture_mode = None;
@@ -595,7 +641,10 @@ mod tests {
         assert_eq!(params.game_mode_active(), None);
         params.picture_mode = Some(14);
         assert_eq!(params.game_mode_active(), Some(false));
-        for mode in [10, 24, 25, 26, 27, 28, 15, 19, 29, 30, 31, 32, 33] {
+        params.picture_mode = Some(15);
+        assert_eq!(params.game_mode_active(), Some(false));
+        // 全部 MTK 游戏模式编号：SDR 游戏(10, 64..=68)、HDR 游戏(16, 25..=29)、杜比游戏(13)
+        for mode in [10, 64, 65, 66, 67, 68, 16, 25, 26, 27, 28, 29, 13] {
             params.picture_mode = Some(mode);
             assert_eq!(params.game_mode_active(), Some(true), "mode {mode}");
         }
@@ -604,7 +653,7 @@ mod tests {
     #[test]
     fn game_mode_reads_device_switch_without_relying_on_freesync() {
         let mut params = GameParameters {
-            video_game_mode: Some(true), picture_mode: Some(16),
+            video_game_mode: Some(true), picture_mode: Some(14),
             freesync: Some(false), ..Default::default()
         };
         assert_eq!(params.game_mode_active(), Some(true));
@@ -624,10 +673,10 @@ mod tests {
 
     #[test]
     fn crosshair_reload_preserves_game_presets_and_never_rewrites_retained_modes() {
-        for mode in [None, Some(16), Some(14), Some(999)] {
+        for mode in [None, Some(15), Some(18), Some(14), Some(999)] {
             assert_eq!(front_sight_reload_mode(true, mode), None);
         }
-        for mode in [10, 24, 25, 29, 33] {
+        for mode in [10, 64, 16, 25, 29, 13] {
             assert_eq!(front_sight_reload_mode(true, Some(mode)), Some(mode));
             assert_eq!(front_sight_reload_mode(false, Some(mode)), None);
         }

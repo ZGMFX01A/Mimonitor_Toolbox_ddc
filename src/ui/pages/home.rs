@@ -23,6 +23,7 @@ pub fn render_home_page<V: 'static>(
     on_select_discovered_ip: impl Fn(&mut V, &str, &mut Context<V>) + 'static + Copy,
 ) -> Div {
     let is_connected = state.is_connected();
+    let text_input_for_enter = text_input.clone();
 
     div()
         .flex()
@@ -211,7 +212,10 @@ pub fn render_home_page<V: 'static>(
                                         .flex_1()
                                         .min_w(px(200.0))
                                         .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                                            if event.keystroke.key == "enter" && !is_connecting {
+                                            if event.keystroke.key == "enter"
+                                                && !is_connecting
+                                                && !text_input_for_enter.read(cx).is_composing()
+                                            {
                                                 on_connect(this, cx);
                                                 cx.stop_propagation();
                                             }

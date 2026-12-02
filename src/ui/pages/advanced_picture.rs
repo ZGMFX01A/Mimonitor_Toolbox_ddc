@@ -169,6 +169,7 @@ impl Render for AdvancedPicture {
                 self.state.color_space.map(|v| v as i32),
                 &[
                     (0, "自动"),
+                    (1, "屏本体"),
                     (3, "sRGB"),
                     (6, "DCI-P3"),
                     (4, "Adobe RGB"),
@@ -200,11 +201,7 @@ impl Render for AdvancedPicture {
             let disabled = !self.connected
                 || self.busy
                 || current.is_none()
-                || (key == "hdr_tone_mapping"
-                    && !self
-                        .state
-                        .mode
-                        .is_some_and(crate::device::picture::is_hdr_tone_mapping_picture_mode));
+                || (key == "hdr_tone_mapping" && !self.state.is_hdr_context());
             let mut row = div()
                 .flex()
                 .flex_wrap()

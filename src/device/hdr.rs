@@ -67,15 +67,19 @@ pub fn query(device_name: &str) -> Option<bool> {
 }
 pub struct HdrMemory {
     last: Option<(String, bool)>,
+    last_failed_switch: Option<(String, bool)>,
     generation: u64,
     last_poll: std::time::Instant,
+    last_dimming_sync: Option<std::time::Instant>,
 }
 impl HdrMemory {
     pub fn new() -> Self {
         Self {
             last: None,
+            last_failed_switch: None,
             generation: 0,
             last_poll: std::time::Instant::now(),
+            last_dimming_sync: None,
         }
     }
     pub fn tick(&mut self, dev: Option<&crate::adb::AdbDevice>, bus: &crate::message::MessageBus) {
@@ -96,10 +100,13 @@ impl HdrMemory {
             .load(std::sync::atomic::Ordering::Acquire);
         if self.generation != generation {
             self.last = None;
+            self.last_failed_switch = None;
+            self.last_dimming_sync = None;
             self.generation = generation;
         }
         if !cfg.hdr_sdr_local_dimming_enabled || dev.is_none() {
             self.last = None;
+            self.last_failed_switch = None;
             return;
         }
         let recovery: Option<crate::presets::recovery::SchedulerRecovery> = cfg
@@ -114,9 +121,12 @@ impl HdrMemory {
             })
         {
             self.last = None;
+            self.last_failed_switch = None;
             return;
         }
-        let dev = dev.unwrap();
+        let Some(dev) = dev else {
+            return;
+        };
         let displays = crate::ddc::list_raw_windows_displays();
         let Some(target) = resolve(&displays, &cfg.hdr_target_display_id) else {
             self.last = None;
@@ -137,25 +147,35 @@ impl HdrMemory {
                 if let Some(value) = value.filter(|v| (0..=3).contains(v)) {
                     match crate::device::picture::set_local_dimming(dev, value as u32) {
                         Ok(()) => {
+                            self.last_failed_switch = None;
+                            self.last_dimming_sync = Some(std::time::Instant::now());
                             let _ = bus.cmd_sender.send(
                                 crate::message::AppCommand::FetchPictureParameters { generation },
                             );
                         }
                         Err(error) => {
-                            let _ = bus.event_sender.send(
-                                crate::message::AppEvent::ToastNotification {
-                                    message: format!("HDR 精密控光联动失败：{error}"),
-                                    is_error: true,
-                                },
-                            );
+                            // 同一次 HDR/SDR 切换失败仅提示一次，避免每 3 秒重复轰炸 Toast
+                            if self.last_failed_switch.as_ref() != Some(&identity) {
+                                self.last_failed_switch = Some(identity.clone());
+                                let _ = bus.event_sender.send(
+                                    crate::message::AppEvent::ToastNotification {
+                                        message: format!("HDR 精密控光联动失败：{error}"),
+                                        is_error: true,
+                                    },
+                                );
+                            }
                             return;
                         }
                     }
                 }
             }
         }
-        // Only remember confirmed hardware values for the current mode. Unknown values never replace memory.
-        if self.last.as_ref().is_none_or(|last| last == &identity) {
+        // 仅在首次或间隔 ≥30 秒时同步稳态控光记忆，避免每 3 秒执行高开销 jni_get 阻塞 ADB 队列
+        let due_sync = self
+            .last_dimming_sync
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(30));
+        if self.last.as_ref().is_none_or(|last| last == &identity) && due_sync {
+            self.last_dimming_sync = Some(std::time::Instant::now());
             if let Ok(value) = crate::device::jni::jni_get(dev, "g_video__vid_local_dimming") {
                 if (0..=3).contains(&value) {
                     let old = if hdr {

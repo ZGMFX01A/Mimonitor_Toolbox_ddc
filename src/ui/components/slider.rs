@@ -35,7 +35,7 @@ impl ContinuousSlider {
         on_change: impl Fn(u32, &mut Window, &mut Context<Self>) + 'static,
     ) -> Self {
         let min_val = min;
-        let max_val = max.max(min_val + 1);
+        let max_val = max.max(min_val.saturating_add(1));
         let step_val = step.max(1);
         let clamped_val = initial_value.map(|v| v.clamp(min_val, max_val));
 
@@ -133,7 +133,7 @@ impl ContinuousSlider {
             if width > px(0.0) {
                 let offset_x = (mouse_x - bounds.left()).clamp(px(0.0), width);
                 let ratio = (offset_x / width).clamp(0.0, 1.0);
-                let span = (self.max - self.min) as f32;
+                let span = self.max.saturating_sub(self.min) as f32;
                 let raw_val = self.min as f32 + ratio * span;
 
                 // 按照 step 对齐
@@ -142,11 +142,14 @@ impl ContinuousSlider {
                     ((raw_val - self.min as f32) / step_f).round() * step_f + self.min as f32;
                 let final_val = (stepped as u32).clamp(self.min, self.max);
 
-                self.value = Some(final_val);
-                if let Some(cb) = &self.on_change {
-                    cb(final_val, window, cx);
+                // 量化后的目标值未变化时不重复触发回调与重绘，避免拖拽微动高频轰炸后台命令
+                if self.value != Some(final_val) {
+                    self.value = Some(final_val);
+                    if let Some(cb) = &self.on_change {
+                        cb(final_val, window, cx);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             }
         }
     }
@@ -245,8 +248,12 @@ impl Element for SliderBoundsTracker {
         _window: &mut Window,
         cx: &mut App,
     ) {
-        self.slider.update(cx, |s, _| {
+        self.slider.update(cx, |s, cx| {
+            let changed = s.last_bounds != Some(bounds);
             s.last_bounds = Some(bounds);
+            if changed {
+                cx.notify();
+            }
         });
     }
 }

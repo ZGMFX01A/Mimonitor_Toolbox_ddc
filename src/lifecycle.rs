@@ -378,6 +378,7 @@ struct UiChild {
     sender: SyncSender<ServerMessage>,
     receiver: Receiver<UiRequest>,
     closing: bool,
+    closing_since: Option<Instant>,
     requests_done: bool,
     _job: crate::adb::client::win32_job::JobGuard,
 }
@@ -436,9 +437,16 @@ impl UiChild {
             sender,
             receiver,
             closing: false,
+            closing_since: None,
             requests_done: false,
             _job: job,
         })
+    }
+    fn mark_closing(&mut self) {
+        self.closing = true;
+        if self.closing_since.is_none() {
+            self.closing_since = Some(Instant::now());
+        }
     }
     fn send(&mut self, message: ServerMessage) -> bool {
         if self.closing {
@@ -446,15 +454,27 @@ impl UiChild {
         }
         if self.sender.try_send(message).is_err() {
             // A stuck UI may be discarded without stopping hardware workers.
-            self.closing = true;
+            self.mark_closing();
             let _ = self.child.kill();
             return false;
         }
         true
     }
+    /// 窗口关闭收尾期间的 ConfigResult 回复必须绕过 closing 拦截，避免 UI 保存任务死等 10 秒超时
+    fn send_reply(&mut self, message: ServerMessage) {
+        let _ = self.sender.try_send(message);
+    }
     fn process_request(&mut self, request: UiRequest, bus: &MessageBus) -> Option<UiRequest> {
         match request {
             UiRequest::Command(AppCommand::Shutdown) => return Some(UiRequest::Quit),
+            UiRequest::Command(
+                cmd @ (AppCommand::CheckUpdate
+                | AppCommand::DownloadUpdate
+                | AppCommand::CancelUpdate
+                | AppCommand::InstallUpdate
+                | AppCommand::OpenUpdateDir
+                | AppCommand::MarkReleaseNotesSeen(_)),
+            ) => return Some(UiRequest::Command(cmd)),
             UiRequest::Command(command) => {
                 match &command {
                     AppCommand::SetDdcBrightness { revision, .. } => {
@@ -484,7 +504,7 @@ impl UiChild {
                         .event_sender
                         .send(AppEvent::ConfigUpdated(config.clone()));
                 }
-                self.send(ServerMessage::ConfigResult { id, result });
+                self.send_reply(ServerMessage::ConfigResult { id, result });
             }
             request => return Some(request),
         }
@@ -515,6 +535,7 @@ struct Snapshot {
     displays: Option<AppEvent>,
     monitors: Option<AppEvent>,
     activity: Option<AppEvent>,
+    update: Option<AppEvent>,
 }
 impl Snapshot {
     fn record(&mut self, event: &AppEvent) {
@@ -554,6 +575,9 @@ impl Snapshot {
             AppEvent::DeviceActivity { active, .. } => {
                 self.activity = active.then(|| event.clone());
             }
+            AppEvent::UpdateStateChanged(_) => {
+                self.update = Some(event.clone());
+            }
             AppEvent::DdcBrightnessChanged {
                 device_id,
                 percent,
@@ -577,6 +601,7 @@ impl Snapshot {
             .chain(self.displays.iter())
             .chain(self.monitors.iter())
             .chain(self.activity.iter())
+            .chain(self.update.iter())
             .cloned()
             .collect()
     }
@@ -587,6 +612,7 @@ pub(crate) fn run_background(
     bus: Arc<MessageBus>,
     tray: Arc<SystemTrayManager>,
     initial: Option<UiAction>,
+    health_start: bool,
 ) {
     let mut ui: Option<UiChild> = None;
     let mut snapshot = Snapshot::default();
@@ -623,6 +649,101 @@ pub(crate) fn run_background(
             generation: bus.active_generation.load(Ordering::Acquire),
         });
     }
+
+    // 初始化自动更新控制器与后台周期调度器（由驻留后台进程独占）
+    let update_event_tx = bus.event_sender.clone();
+    let mut updater = crate::update::Updates::new(move |snap| {
+        let _ = update_event_tx.send(AppEvent::UpdateStateChanged(snap));
+    });
+    let current_version = env!("APP_VERSION");
+    let show_notes_enabled = cfg.show_release_notes_on_update;
+    let seen_version = cfg.last_seen_release_notes_version.clone();
+    if !show_notes_enabled {
+        if seen_version != current_version {
+            let _ = crate::config::update_settings(|c| {
+                c.last_seen_release_notes_version = current_version.to_string();
+            });
+        }
+    } else if seen_version != current_version {
+        if health_start
+            || crate::update::has_installed_update_record(current_version)
+            || (!seen_version.is_empty()
+                && crate::update::is_newer_version(current_version, &seen_version))
+        {
+            if let Some(notes) = crate::update::load_installed_release_notes(current_version) {
+                updater.set_installed_release_notes(Some(notes));
+            } else {
+                updater.set_installed_release_notes(Some(crate::update::InstalledReleaseNotes {
+                    version: current_version.to_string(),
+                    ..Default::default()
+                }));
+                updater.fetch_installed_notes_async(
+                    current_version.to_string(),
+                    cfg.update_mirrors.clone(),
+                );
+            }
+            if health_start {
+                let _ = tray.show_warning(
+                    &format!("已更新到 v{current_version}"),
+                    "点击打开工具箱可在软件设置中查看本次更新说明。",
+                );
+            }
+        } else if seen_version.is_empty() {
+            let _ = crate::config::update_settings(|c| {
+                c.last_seen_release_notes_version = current_version.to_string();
+            });
+        }
+    }
+    snapshot.record(&AppEvent::UpdateStateChanged(updater.snapshot()));
+
+    // --health-start 健康握手：常驻总线、托盘与更新模块均初始化就绪后向 helper 确认存活
+    if health_start {
+        println!("{}", crate::swap::HEALTH_SIGNAL);
+        let _ = std::io::stdout().flush();
+    }
+
+    let recovering = health_start || std::env::var_os(crate::swap::ENV_ROLLED_BACK).is_some();
+    if std::env::var_os(crate::swap::ENV_ROLLED_BACK).is_some() {
+        crate::logger::log_info("检测到上次自动更新启动失败并已自动回滚到当前版本");
+        let _ = tray.show_warning(
+            "更新已自动回滚",
+            "新版本启动检查未通过，已自动恢复到原版本；可稍后在软件设置中手动重试。",
+        );
+    }
+    let mut update_schedule =
+        crate::update::schedule::Schedule::new(cfg.auto_update, recovering, Instant::now());
+    let (handoff_tx, handoff_rx) =
+        mpsc::channel::<Result<std::process::ChildStdin, String>>();
+    let mut handing_off = false;
+    let mut automatic_handoff = false;
+
+    let trigger_install = |automatic: bool,
+                               updater: &crate::update::Updates,
+                               handing_off: &mut bool,
+                               automatic_handoff: &mut bool| {
+        if *handing_off {
+            return;
+        }
+        let latest_cfg = crate::config::load_settings();
+        if automatic && !latest_cfg.auto_update {
+            return;
+        }
+        match updater.install_input() {
+            Ok((path, man)) => {
+                *handing_off = true;
+                *automatic_handoff = automatic;
+                let tx = handoff_tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::swap::prepare(&path, &man));
+                });
+            }
+            Err(error) => {
+                crate::logger::log_info(&format!("启动更新安装失败: {error}"));
+                updater.set_error(crate::update::Failure::Install, Some(error));
+            }
+        }
+    };
+
     let mut sent_through = 0;
     let mut spawn_attempts = (0, 0u8);
     let mut quitting = false;
@@ -632,6 +753,38 @@ pub(crate) fn run_background(
         }
         if instance.take_brightness() {
             activate(UiAction::Brightness, &mut pending);
+        }
+
+        // 检查后台更新替换事务的交接握手结果
+        if let Ok(handoff_res) = handoff_rx.try_recv() {
+            match handoff_res {
+                Ok(mut pipe) => {
+                    let latest_cfg = crate::config::load_settings();
+                    if updater.install_input().is_err()
+                        || (automatic_handoff && !latest_cfg.auto_update)
+                    {
+                        // 丢弃 pipe 发送 EOF，待命 helper 将安全中止而不提交替换
+                        handing_off = false;
+                    } else if let Err(error) =
+                        writeln!(pipe, "{}", crate::swap::DEPART_SIGNAL).and_then(|_| pipe.flush())
+                    {
+                        crate::logger::log_info(&format!("向更新程序发送离场信号失败: {error}"));
+                        handing_off = false;
+                        updater.set_error(crate::update::Failure::Handoff, Some(error.to_string()));
+                    } else {
+                        crate::logger::log_info("更新交接已确认，正在有序退出以完成版本替换...");
+                        quitting = true;
+                    }
+                }
+                Err(error) => {
+                    handing_off = false;
+                    crate::logger::log_info(&format!("准备更新替换事务失败: {error}"));
+                    updater.set_error(crate::update::Failure::Handoff, Some(error));
+                }
+            }
+        }
+        if quitting {
+            break;
         }
 
         if let Some(child) = &mut ui {
@@ -651,10 +804,67 @@ pub(crate) fn run_background(
                 };
                 match request {
                     UiRequest::Activated(id) => pending.retain(|a| a.id != id),
-                    UiRequest::Closing => child.closing = true,
+                    UiRequest::Closing => child.mark_closing(),
                     UiRequest::Quit | UiRequest::Command(AppCommand::Shutdown) => quitting = true,
+                    UiRequest::Command(AppCommand::CheckUpdate) => {
+                        update_schedule.manual(Instant::now());
+                        let mirrors = crate::config::load_settings().update_mirrors.clone();
+                        updater.run(false, mirrors);
+                    }
+                    UiRequest::Command(AppCommand::DownloadUpdate) => {
+                        update_schedule.manual(Instant::now());
+                        let mirrors = crate::config::load_settings().update_mirrors.clone();
+                        updater.run(true, mirrors);
+                    }
+                    UiRequest::Command(AppCommand::CancelUpdate) => {
+                        update_schedule.manual(Instant::now());
+                        updater.cancel();
+                    }
+                    UiRequest::Command(AppCommand::InstallUpdate) => {
+                        update_schedule.manual(Instant::now());
+                        trigger_install(false, &updater, &mut handing_off, &mut automatic_handoff);
+                    }
+                    UiRequest::Command(AppCommand::OpenUpdateDir) => {
+                        if let Err(error) = updater.open_dir() {
+                            let _ = bus.event_sender.send(AppEvent::ToastNotification {
+                                message: format!("无法打开更新缓存目录：{error}"),
+                                is_error: true,
+                            });
+                        }
+                    }
+                    UiRequest::Command(AppCommand::MarkReleaseNotesSeen(ver)) => {
+                        if let Ok(updated) = crate::config::update_settings(|c| {
+                            c.last_seen_release_notes_version = ver.clone();
+                        }) {
+                            let _ = bus
+                                .event_sender
+                                .send(AppEvent::ConfigUpdated((*updated).clone()));
+                        }
+                        updater.set_installed_release_notes(None);
+                    }
                     _ => unreachable!(),
                 }
+            }
+        }
+
+        // 驱动自动更新后台周期调度（仅在未进入替换交接时执行）
+        if !handing_off {
+            let latest_cfg = crate::config::load_settings();
+            let current_status = updater.snapshot().status;
+            use crate::update::schedule::Action;
+            match update_schedule.tick(
+                latest_cfg.auto_update,
+                updater.is_busy(),
+                &current_status,
+                Instant::now(),
+            ) {
+                Some(Action::Check) => updater.automatic_check(latest_cfg.update_mirrors.clone()),
+                Some(Action::Download) => updater.run(true, latest_cfg.update_mirrors.clone()),
+                Some(Action::Install) => {
+                    trigger_install(true, &updater, &mut handing_off, &mut automatic_handoff);
+                }
+                Some(Action::Cancel) => updater.cancel(),
+                None => {}
             }
         }
 
@@ -664,11 +874,14 @@ pub(crate) fn run_background(
             };
             match &event {
                 AppEvent::AdbConnectionWarning { message, generation } => {
-                    bus.active_generation.with_current(*generation, || {
-                        if !bus.is_shutdown.load(Ordering::Acquire) && !tray.show_warning("ADB 连接失败", message) {
-                            crate::logger::log_adb("Windows 托盘告警提交失败");
-                        }
-                    });
+                    // 先检查代次再在锁外调用 Win32 Shell_NotifyIconW，避免持 commit_gate 锁执行跨进程 RPC
+                    let should_warn = bus
+                        .active_generation
+                        .with_current(*generation, || !bus.is_shutdown.load(Ordering::Acquire))
+                        .unwrap_or(false);
+                    if should_warn && !tray.show_warning("ADB 连接失败", message) {
+                        crate::logger::log_adb("Windows 托盘告警提交失败");
+                    }
                     continue;
                 }
                 AppEvent::OpenBrightness => {
@@ -720,7 +933,16 @@ pub(crate) fn run_background(
             break;
         }
         if let Some(child) = &mut ui {
-            if child.requests_done && matches!(child.child.try_wait(), Ok(Some(_))) {
+            let exited = matches!(child.child.try_wait(), Ok(Some(_)));
+            let timed_out_closing = child
+                .closing_since
+                .is_some_and(|since| since.elapsed() >= Duration::from_secs(4));
+            if (child.requests_done && exited) || timed_out_closing {
+                if timed_out_closing && !exited {
+                    crate::logger::log_info("UI 子进程关闭超时，已强制回收以便重新打开界面");
+                    let _ = child.child.kill();
+                    let _ = child.child.wait();
+                }
                 ui = None;
                 sent_through = 0;
             }

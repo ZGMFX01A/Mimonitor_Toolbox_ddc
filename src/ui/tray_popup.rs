@@ -221,11 +221,19 @@ impl TrayBrightnessPopupView {
                 self.ddc_sliders.insert(mon.device_id.clone(), slider);
             }
         }
+        // 清理已断开热插拔的外接显示器滑块实体，避免残留泄漏
+        let active_ids: std::collections::HashSet<&str> =
+            monitors.iter().map(|m| m.device_id.as_str()).collect();
+        self.ddc_sliders
+            .retain(|id, _| active_ids.contains(id.as_str()));
         cx.notify();
     }
 
     /// 点击“刷新显示器”
     pub fn refresh_monitors(&mut self, cx: &mut Context<Self>) {
+        if self.is_refreshing {
+            return;
+        }
         self.is_refreshing = true;
         self.status_msg = Some("正在后台异步刷新显示器...".to_string());
         let state = self.app_state.read(cx);
@@ -237,46 +245,6 @@ impl TrayBrightnessPopupView {
             });
         }
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write(request_id: u64, target: u32) -> Option<BacklightSubmission> {
-        Some(BacklightSubmission { generation: 1, request_id, target })
-    }
-
-    #[test]
-    fn backlight_keeps_target_during_old_reads_and_unrelated_notifications() {
-        let mut pending = write(10, 1);
-        let mut results = std::collections::BTreeMap::new();
-        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(15), &results), Some(1));
-        results.insert(9, (1, None));
-        results.insert(8, (1, Some("older command failed".into())));
-        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(12), &results), Some(1));
-        results.insert(10, (1, None));
-        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(1), &results), Some(1));
-        assert!(pending.is_none());
-        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(25), &results), Some(25));
-    }
-
-    #[test]
-    fn backlight_rolls_back_only_for_its_own_failure_or_a_session_change() {
-        let mut pending = write(11, 30);
-        let mut results = std::collections::BTreeMap::new();
-        results.insert(11, (0, Some("previous session".into())));
-        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(15), &results), Some(30));
-        results.insert(11, (1, Some("write failed".into())));
-        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(15), &results), Some(15));
-        assert!(pending.is_none());
-        pending = write(12, 40);
-        assert_eq!(backlight_display_value(&mut pending, 2, true, None, &results), None);
-        assert!(pending.is_none());
-        pending = write(13, 50);
-        assert_eq!(backlight_display_value(&mut pending, 1, false, None, &results), None);
-        assert!(pending.is_none());
     }
 }
 
@@ -480,6 +448,15 @@ impl Render for TrayBrightnessPopupView {
                             }),
                     ),
             )
+            // 状态或错误提示条（避免写入失败静默吞掉）
+            .when_some(self.status_msg.clone(), |d, msg| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ThemeColors::TEXT_SECONDARY()))
+                        .child(msg),
+                )
+            })
             // 底部操作栏: 刷新显示器 / 打开工具箱
             .child(
                 div()
@@ -521,5 +498,45 @@ impl Render for TrayBrightnessPopupView {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(request_id: u64, target: u32) -> Option<BacklightSubmission> {
+        Some(BacklightSubmission { generation: 1, request_id, target })
+    }
+
+    #[test]
+    fn backlight_keeps_target_during_old_reads_and_unrelated_notifications() {
+        let mut pending = write(10, 1);
+        let mut results = std::collections::BTreeMap::new();
+        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(15), &results), Some(1));
+        results.insert(9, (1, None));
+        results.insert(8, (1, Some("older command failed".into())));
+        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(12), &results), Some(1));
+        results.insert(10, (1, None));
+        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(1), &results), Some(1));
+        assert!(pending.is_none());
+        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(25), &results), Some(25));
+    }
+
+    #[test]
+    fn backlight_rolls_back_only_for_its_own_failure_or_a_session_change() {
+        let mut pending = write(11, 30);
+        let mut results = std::collections::BTreeMap::new();
+        results.insert(11, (0, Some("previous session".into())));
+        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(15), &results), Some(30));
+        results.insert(11, (1, Some("write failed".into())));
+        assert_eq!(backlight_display_value(&mut pending, 1, true, Some(15), &results), Some(15));
+        assert!(pending.is_none());
+        pending = write(12, 40);
+        assert_eq!(backlight_display_value(&mut pending, 2, true, None, &results), None);
+        assert!(pending.is_none());
+        pending = write(13, 50);
+        assert_eq!(backlight_display_value(&mut pending, 1, false, None, &results), None);
+        assert!(pending.is_none());
     }
 }

@@ -22,7 +22,7 @@ const MAX_RING_BUFFER_ENTRIES: usize = 1000;
 static LOG_RING_BUFFER: LazyLock<Mutex<VecDeque<LogEntry>>> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(MAX_RING_BUFFER_ENTRIES)));
 
-/// 获取日志存储目录 (`%LOCALAPPDATA%/.gpro_controller/logs`)
+/// 获取日志存储目录 (`%LOCALAPPDATA%/.mimonitor_toolbox_ddc/logs`)
 pub fn get_log_dir() -> PathBuf {
     let dir = crate::config::get_app_data_dir().join("logs");
     let _ = fs::create_dir_all(&dir);
@@ -88,6 +88,9 @@ pub fn log_preset(msg: &str) {
 
 /// 记录专用 ADB 操作审计日志（同时独立追加至 adb.log）
 pub fn log_adb(cmd_and_result: &str) {
+    if !LOG_ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
     append_entry("ADB", cmd_and_result);
 
     let _guard = LOG_LOCK.lock();
@@ -108,6 +111,7 @@ pub fn get_recent_logs() -> Vec<LogEntry> {
 
 /// 导出完整日志文件到指定文件路径
 pub fn export_logs_to_file(target_path: &Path) -> Result<(), std::io::Error> {
+    let _guard = LOG_LOCK.lock();
     let app_log = get_log_dir().join("app.log");
     if app_log.exists() {
         fs::copy(&app_log, target_path)?;
@@ -115,6 +119,7 @@ pub fn export_logs_to_file(target_path: &Path) -> Result<(), std::io::Error> {
         let mut file = OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(true)
             .open(target_path)?;
         let buf = LOG_RING_BUFFER.lock();
         for entry in buf.iter() {

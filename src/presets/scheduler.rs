@@ -16,7 +16,10 @@ pub fn parse_hhmm(text: &str) -> Option<u32> {
         return None;
     }
     let parts: Vec<&str> = trimmed.split(':').collect();
-    if parts.len() != 2 {
+    if parts.len() != 2
+        || !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let h: u32 = parts[0].parse().ok()?;
@@ -190,7 +193,7 @@ impl AutoTaskScheduler {
             _ => 30,
         };
         self.backoff_until_ticks
-            .insert(key.to_string(), self.current_tick + wait_ticks);
+            .insert(key.to_string(), self.current_tick.saturating_add(wait_ticks));
     }
 
     /// 清除操作失败计数与退避状态
@@ -277,6 +280,12 @@ impl AutoTaskScheduler {
             if let Some(b) = self.initial_baseline.take() {
                 baseline_candidate = Some(b);
             }
+        }
+
+        // 清理该任务关联的阻断标记与等待标记
+        self.blocked_task_ids.retain(|id| id != task_id);
+        if self.waiting_task_id.as_deref() == Some(task_id) {
+            self.waiting_task_id = None;
         }
 
         // 2. 若暂挂记录正是该任务
@@ -412,6 +421,12 @@ impl AutoTaskScheduler {
         let active_match =
             find_active_task(tasks, now_minutes).map(|t| (t.id.clone(), t.preset_id.clone()));
 
+        // 当曾失败被阻断的任务已离开其有效时段，自动解除阻断，避免单次瞬时抖动导致跨日/次日永久失效
+        if !self.blocked_task_ids.is_empty() {
+            let active_id = active_match.as_ref().map(|(id, _)| id.as_str());
+            self.blocked_task_ids.retain(|id| active_id == Some(id.as_str()));
+        }
+
         // 1. 若时段结束（切出到无任务状态）
         if active_match.is_none() {
             if let Some(prev_id) = self.active_task_id.take() {
@@ -545,6 +560,8 @@ impl AutoTaskScheduler {
 
         // 5. 处理 A -> B 任务衔接：
         // 若之前已有活跃任务 A，其 initial_baseline 必须继承给任务 B，绝不能清空基线导致退出时无法还原
+        let had_initial_baseline = self.initial_baseline.is_some();
+        let prev_session = self.session.clone();
         let current_baseline = if let Some(init) = self.initial_baseline.clone() {
             let source_device = self
                 .session
@@ -615,6 +632,13 @@ impl AutoTaskScheduler {
         self.pending_restore = Some((new_task_id.clone(), current_baseline.clone()));
         if let Err(error) = executor.checkpoint(self, tasks) {
             crate::logger::log_preset(&format!("基线保存失败，未写入硬件：{error}"));
+            // 尚未写入硬件，必须回滚刚刚在内存中预置的恢复记录与本轮新捕获的基线
+            self.pending_restore_record = None;
+            self.pending_restore = None;
+            if !had_initial_baseline {
+                self.initial_baseline = None;
+                self.session = prev_session;
+            }
             self.record_failure(&activate_key);
             return;
         }
@@ -628,7 +652,9 @@ impl AutoTaskScheduler {
                 apply_result.summary()
             ));
             self.record_failure(&activate_key);
-            self.blocked_task_ids.push(new_task_id.clone());
+            if !self.blocked_task_ids.contains(&new_task_id) {
+                self.blocked_task_ids.push(new_task_id.clone());
+            }
             return;
         }
 
@@ -1569,5 +1595,30 @@ pub mod tests {
         assert!(device.last_applied_values.lock().is_none());
         assert!(state.initial_baseline.is_none());
         assert_eq!(state.orphaned_restores.len(), 1);
+    }
+
+    #[test]
+    fn parse_hhmm_rejects_signed_prefix_and_unblocks_after_window() {
+        assert_eq!(parse_hhmm("+9:00"), None);
+        assert_eq!(parse_hhmm("+0:+5"), None);
+        assert_eq!(parse_hhmm("09:05"), Some(9 * 60 + 5));
+
+        let mut state = AutoTaskScheduler::new();
+        state.blocked_task_ids.push("t1".into());
+        let mut tasks = vec![AutoTaskItem {
+            id: "t1".into(),
+            start: "08:00".into(),
+            end: "10:00".into(),
+            preset_id: "p".into(),
+            snapshot: None,
+        }];
+        let presets = HashMap::from([(
+            "p".into(),
+            HashMap::from([("picture_mode".into(), serde_json::json!(10))]),
+        )]);
+        let device = MockPresetExecutor::new(true);
+        // 离开 08:00-10:00 时段后，阻断标记自动解除，避免次日永久失效
+        state.poll_and_check_with_executor(11 * 60, &mut tasks, &presets, None, true, &device);
+        assert!(state.blocked_task_ids.is_empty());
     }
 }

@@ -12,12 +12,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, EnumThreadWindows, GetClassNameW, GetCursorPos, GetMessageW, IsWindowVisible,
-    KillTimer, LoadIconW, PostMessageW, PostQuitMessage, SetTimer,
-    RegisterClassW, SetForegroundWindow, TrackPopupMenuEx, TranslateMessage, CW_USEDEFAULT,
-    MF_SEPARATOR, MF_STRING, TPM_NOANIMATION, TPM_RETURNCMD, WM_CLOSE, WM_DESTROY,
-    WM_INITMENUPOPUP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DispatchMessageW, EnumThreadWindows, GetClassNameW, GetCursorPos, GetMessageW, IsWindow,
+    IsWindowVisible, KillTimer, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenuEx, TranslateMessage,
+    CW_USEDEFAULT, MF_SEPARATOR, MF_STRING, TPM_NOANIMATION, TPM_RETURNCMD, WM_CANCELMODE,
+    WM_CLOSE, WM_DESTROY, WM_INITMENUPOPUP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 /// 托盘后台线程向 GPUI 线程桥接分发的强类型事件
@@ -39,6 +39,28 @@ const CMD_QUIT: usize = 1004;
 
 static MENU_CHOICES: Mutex<Vec<catalog::Choice>> = Mutex::new(Vec::new());
 static EVENT_SENDER: Mutex<Option<Sender<TrayEvent>>> = Mutex::new(None);
+/// Explorer 重启后 Windows 广播的托盘重建消息 ID
+static WM_TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+unsafe fn add_tray_icon(hwnd: HWND) {
+    let icon = app_icon();
+    let mut tip = [0u16; 128];
+    let tip_text = "Mimonitor 工具箱";
+    for (i, ch) in tip_text.encode_utf16().take(127).enumerate() {
+        tip[i] = ch;
+    }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: icon,
+        szTip: tip,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+}
 
 thread_local! {
     static MENU_PAINT_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -87,10 +109,17 @@ impl SystemTrayManager {
         }
     }
 
-    /// 启动 Win32 托盘图标及后台专属消息循环（安全桥接 GPUI 线程）
+    /// 启动 Win32 托盘图标及后台专属消息循环（同步等待窗口就绪，防止 start/shutdown 竞态死锁）
     pub fn start(&self) {
+        let mut worker_slot = self.worker_thread.lock();
+        if worker_slot.is_some() {
+            return;
+        }
         let hwnd_holder = self.hwnd_raw.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let handle = thread::spawn(move || unsafe {
+            let taskbar_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            WM_TASKBAR_CREATED.store(taskbar_msg, std::sync::atomic::Ordering::Release);
             let class_name = w!("MimonitorTrayWindowClass");
 
             unsafe extern "system" fn wnd_proc(
@@ -167,12 +196,16 @@ impl SystemTrayManager {
                                             }
                                             let label: Vec<u16> =
                                                 entry.label.encode_utf16().chain(Some(0)).collect();
-                                            let _ = AppendMenuW(
+                                            if AppendMenuW(
                                                 h_menu,
                                                 windows::Win32::UI::WindowsAndMessaging::MF_POPUP,
                                                 submenu.0 as usize,
                                                 PCWSTR(label.as_ptr()),
-                                            );
+                                            )
+                                            .is_err()
+                                            {
+                                                let _ = DestroyMenu(submenu);
+                                            }
                                         }
                                     }
                                 }
@@ -189,10 +222,12 @@ impl SystemTrayManager {
                                     hwnd,
                                     None,
                                 );
-                                cancel_menu_paint(hwnd);
-                                // Complete notification-area menu dismissal
-                                // before a subsequent click starts another menu.
-                                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                                if IsWindow(Some(hwnd)).as_bool() {
+                                    cancel_menu_paint(hwnd);
+                                    // Complete notification-area menu dismissal
+                                    // before a subsequent click starts another menu.
+                                    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+                                }
                                 let _ = DestroyMenu(h_menu);
 
                                 if let Some(ref tx) = *EVENT_SENDER.lock() {
@@ -263,10 +298,19 @@ impl SystemTrayManager {
                         LRESULT(0)
                     }
                     WM_DESTROY => {
+                        cancel_menu_paint(hwnd);
                         PostQuitMessage(0);
                         LRESULT(0)
                     }
-                    _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                    _ => {
+                        let taskbar_msg = WM_TASKBAR_CREATED.load(std::sync::atomic::Ordering::Acquire);
+                        if taskbar_msg != 0 && msg == taskbar_msg {
+                            // Explorer 重启后重新注册系统托盘图标，避免常驻进程失去交互入口
+                            add_tray_icon(hwnd);
+                            return LRESULT(0);
+                        }
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
                 }
             }
 
@@ -294,51 +338,50 @@ impl SystemTrayManager {
 
             let hwnd = match hwnd_res {
                 Ok(h) => h,
-                Err(_) => return,
+                Err(_) => {
+                    let _ = ready_tx.send(());
+                    return;
+                }
             };
 
             // 初始化托盘图标
-            let icon = app_icon();
-            let mut tip = [0u16; 128];
-            let tip_str = "Mimonitor 工具箱".encode_utf16().collect::<Vec<u16>>();
-            let copy_len = tip_str.len().min(127);
-            tip[..copy_len].copy_from_slice(&tip_str[..copy_len]);
-
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-                uCallbackMessage: WM_TRAY_CALLBACK,
-                hIcon: icon,
-                szTip: tip,
-                ..Default::default()
-            };
-
-            let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+            add_tray_icon(hwnd);
             *hwnd_holder.lock() = Some(hwnd.0 as isize);
+            let _ = ready_tx.send(());
 
-            // 保持 Win32 消息循环
+            // 保持 Win32 消息循环（GetMessageW 返回 0 表示 WM_QUIT，-1 表示出错，均必须退出防死循环）
             let mut msg = std::mem::zeroed();
-            while GetMessageW(&mut msg, None, 0, 0).into() {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
 
-            // 退出清理
-            let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
-            let _ = DestroyWindow(hwnd);
+            // 退出清理（WM_CLOSE 已销毁句柄，仅在仍有效时兜底清理避免双重 DestroyWindow）
             *hwnd_holder.lock() = None;
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = DestroyWindow(hwnd);
+            }
         });
 
-        *self.worker_thread.lock() = Some(handle);
+        *worker_slot = Some(handle);
+        drop(worker_slot);
+        let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(3));
     }
 
-    /// 关闭托盘管理器，安全发送 WM_CLOSE 并等待线程有界退出
+    /// 关闭托盘管理器，先取消模态菜单再发送 WM_CLOSE 并等待线程有界退出
     pub fn shutdown(&self) {
-        if let Some(raw) = *self.hwnd_raw.lock() {
+        let raw_opt = self.hwnd_raw.lock().take();
+        if let Some(raw) = raw_opt {
             unsafe {
                 let hwnd = HWND(raw as *mut _);
+                let _ = PostMessageW(Some(hwnd), WM_CANCELMODE, WPARAM(0), LPARAM(0));
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
@@ -349,8 +392,10 @@ impl SystemTrayManager {
 
     /// Submit a native notification from the resident, without launching GPUI.
     pub fn show_warning(&self, title: &str, message: &str) -> bool {
-        let hwnd = self.hwnd_raw.lock();
-        let Some(raw) = *hwnd else { return false; };
+        // 取出句柄后立即释放锁，避免持锁期间发起同步跨进程 Shell_NotifyIconW RPC
+        let Some(raw) = *self.hwnd_raw.lock() else {
+            return false;
+        };
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: HWND(raw as *mut _),
@@ -389,6 +434,43 @@ fn copy_notification_text(buffer: &mut [u16], text: &str) {
         }
         buffer[length..length + encoded.len()].copy_from_slice(encoded);
         length += encoded.len();
+    }
+}
+
+impl Drop for SystemTrayManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Use the same embedded icon for Explorer, taskbar, windows and tray.
+fn app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
+    unsafe {
+        let module =
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        LoadIconW(Some(module.into()), PCWSTR(1usize as *const u16)).unwrap_or_default()
+    }
+}
+
+pub fn set_window_icon(hwnd: HWND) {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETICON};
+        let icon = app_icon();
+        if icon.is_invalid() {
+            return;
+        }
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(0)),
+            Some(LPARAM(icon.0 as isize)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(1)),
+            Some(LPARAM(icon.0 as isize)),
+        );
     }
 }
 
@@ -431,38 +513,5 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         tray.shutdown();
-    }
-}
-
-impl Drop for SystemTrayManager {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-/// Use the same embedded icon for Explorer, taskbar, windows and tray.
-fn app_icon() -> windows::Win32::UI::WindowsAndMessaging::HICON {
-    unsafe {
-        let module =
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
-        LoadIconW(Some(module.into()), PCWSTR(1usize as *const u16)).unwrap_or_default()
-    }
-}
-pub fn set_window_icon(hwnd: HWND) {
-    unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETICON};
-        let icon = app_icon();
-        SendMessageW(
-            hwnd,
-            WM_SETICON,
-            Some(WPARAM(0)),
-            Some(LPARAM(icon.0 as isize)),
-        );
-        SendMessageW(
-            hwnd,
-            WM_SETICON,
-            Some(WPARAM(1)),
-            Some(LPARAM(icon.0 as isize)),
-        );
     }
 }

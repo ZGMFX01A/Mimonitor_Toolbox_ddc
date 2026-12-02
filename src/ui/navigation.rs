@@ -390,6 +390,13 @@ pub const SETTINGS: &[Setting] = &[
         "autostart startup 登录 启动"
     ),
     setting!(
+        "auto-update",
+        "自动更新与版本检查",
+        TOOLS,
+        "preferences",
+        "update auto_update mirror release version 更新 升级 检查更新 镜像 版本"
+    ),
+    setting!(
         "theme",
         "界面主题",
         TOOLS,

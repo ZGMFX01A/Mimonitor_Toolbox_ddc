@@ -17,8 +17,13 @@ pub mod logger;
 pub mod message;
 pub mod presets;
 mod resources;
+pub mod swap;
 pub mod tray;
 pub mod ui;
+pub mod update;
+#[cfg(test)]
+#[path = "../version_format.rs"]
+mod version_format;
 
 use gpui::prelude::*;
 use gpui::{
@@ -1290,7 +1295,7 @@ fn run_diagnose_cli(target_ip: &str) {
                             let guard = ddc::PhysicalMonitorsGuard::new(1, phys);
                             if let Some(h_p) = guard.handle(0) {
                                 if let Some((min_b, cur_b, max_b, is_vcp)) =
-                                    ddc::read_physical_monitor_brightness(h_p)
+                                    unsafe { ddc::read_physical_monitor_brightness(h_p) }
                                 {
                                     let pct = ddc::normalize_brightness(cur_b, min_b, max_b);
                                     println!(
@@ -1373,7 +1378,7 @@ fn run_diagnose_json_cli() {
                         let guard = ddc::PhysicalMonitorsGuard::new(1, phys);
                         if let Some(h_p) = guard.handle(0) {
                             if let Some((b_min, b_cur, b_max, _)) =
-                                ddc::read_physical_monitor_brightness(h_p)
+                                unsafe { ddc::read_physical_monitor_brightness(h_p) }
                             {
                                 ddc_supported = true;
                                 min_b = b_min;
@@ -1661,6 +1666,23 @@ fn main() {
         }
     };
 
+    // 自动更新预检与事务替换专用 CLI 入口（须在单实例互斥锁之前执行）
+    if args.iter().any(|arg| arg == "--version") {
+        println!("{}", env!("APP_VERSION"));
+        return;
+    }
+    if args.iter().any(|arg| arg == "--smoke-test") {
+        let _ = config::AppConfig::default();
+        return;
+    }
+    if args.iter().any(|arg| arg == "--update-worker") {
+        if let Err(error) = swap::helper() {
+            eprintln!("更新事务执行失败: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // 检查只读硬件诊断参数
     if args.iter().any(|arg| arg == "--diagnose") {
         let ip = args
@@ -1701,8 +1723,9 @@ fn main() {
         }
         return;
     }
-    let start_in_tray = args.iter().any(|arg| arg == "--tray");
-    let is_open_brightness = args.iter().any(|arg| arg == "--open-brightness");
+    let health_start = args.iter().any(|arg| arg == "--health-start");
+    let start_in_tray = health_start || args.iter().any(|arg| arg == "--tray");
+    let is_open_brightness = !health_start && args.iter().any(|arg| arg == "--open-brightness");
     let instance = match instance::Instance::acquire(start_in_tray, is_open_brightness) {
         Ok(Some(instance)) => Arc::new(instance),
         Ok(None) => return,
@@ -1752,7 +1775,7 @@ fn main() {
     } else if !start_in_tray {
         Some(lifecycle::UiAction::Main)
     } else { None };
-    lifecycle::run_background(instance, bus, tray_manager, initial);
+    lifecycle::run_background(instance, bus, tray_manager, initial, health_start);
 }
 
 /// Only the on-demand UI child enters GPUI. The backend never initializes it.
@@ -1860,10 +1883,16 @@ fn run_ui_application(
 
                         cx.new(|cx| MainWindow::new(state_entity, cx))
                     },
-                )
-                .expect("初始化 GPUI 主窗口失败");
+                );
 
-            *handle_storage.lock() = Some(win.into());
+            match win {
+                Ok(win) => {
+                    *handle_storage.lock() = Some(win.into());
+                }
+                Err(error) => {
+                    logger::log_info(&format!("初始化 GPUI 主窗口失败: {error}"));
+                }
+            }
         };
 
         let open_main_window_for_tray = Arc::new(Mutex::new(open_main_window.clone()));
@@ -1926,6 +1955,12 @@ fn run_ui_application(
                             use windows::Win32::UI::WindowsAndMessaging::*;
                             let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                             SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_POPUP.0 as isize);
+                            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                            SetWindowLongPtrW(
+                                hwnd,
+                                GWL_EXSTYLE,
+                                ex_style | WS_EX_TOOLWINDOW.0 as isize,
+                            );
                             if let Some(owner) = owner {
                                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
                             }
@@ -2147,7 +2182,9 @@ fn run_ui_application(
                                 Ok(is_active) => {
                                     let mut focus_state = popup_focus_state.lock();
                                     if is_active {
+                                        // 持续刷新最后活跃时刻，确保 700ms 是自真正失焦起算而非自窗口创建起算
                                         focus_state.0 = true;
+                                        focus_state.1 = std::time::Instant::now();
                                     } else if focus_state.1.elapsed() > Duration::from_millis(700) {
                                         logger::log_info("统一亮度弹窗失焦关闭");
                                         let _ = popup_h.update(cx, |_, window, _| {
@@ -2175,7 +2212,9 @@ fn run_ui_application(
                                 Ok(is_active) => {
                                     let mut focus_state = value_popup_focus_state.lock();
                                     if is_active {
+                                        // 持续刷新最后活跃时刻，避免打开超 700ms 后瞬时焦点抖动立即关窗
                                         focus_state.0 = true;
+                                        focus_state.1 = std::time::Instant::now();
                                     } else if focus_state.1.elapsed() > Duration::from_millis(700) {
                                         logger::log_info("数值调节浮窗失焦关闭");
                                         let _ = val_popup_h.update(cx, |_, window, _| {
@@ -2574,6 +2613,11 @@ fn run_ui_application(
                                     st.config = config;
                                     cx.notify();
                                 }
+                                AppEvent::UpdateStateChanged(snapshot) => {
+                                    st.tools_page.update(cx, |view, cx| {
+                                        view.set_update_snapshot(snapshot, cx);
+                                    });
+                                }
                                 AppEvent::ToolResult {
                                     report,
                                     is_error,
@@ -2770,6 +2814,17 @@ fn run_ui_application(
                                 cx.quit();
                             }
                         });
+                    }
+
+                    // 3. 若 UI 子进程内所有面板/浮窗/OSD 均已关闭，则主动退出回收 GPUI 与 GPU 资源
+                    if lifecycle::ui_client().is_some()
+                        && main_window_handle.lock().is_none()
+                        && tray_popup_handle.lock().is_none()
+                        && value_popup_handle.lock().is_none()
+                        && osd_handle.lock().is_none()
+                    {
+                        let _ = async_cx.update(|cx| cx.quit());
+                        break;
                     }
 
                     // 休眠 40ms 维持低负载高平滑事件响应

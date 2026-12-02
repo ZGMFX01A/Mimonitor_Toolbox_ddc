@@ -357,6 +357,19 @@ impl TrayValuePopupView {
 
     /// 触发参数异步刷新
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.is_refreshing {
+            return;
+        }
+        let (cur_gen, connected) = {
+            let st = self.app_state.read(cx);
+            (
+                st.bus.active_generation.load(Ordering::Relaxed),
+                st.adb_state.is_connected(),
+            )
+        };
+        if cur_gen != self.initial_generation || !connected {
+            return;
+        }
         self.is_refreshing = true;
         self.status_msg = Some("正在读取参数...".to_string());
         self.is_error = false;

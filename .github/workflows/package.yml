@@ -41,16 +41,43 @@ jobs:
           rustup toolchain install "${toolchain}-x86_64-pc-windows-msvc" --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Prepare optional Ed25519 update signer
+        id: signer
+        env:
+          MIMONITOR_UPDATE_SIGNING_KEY: ${{ secrets.MIMONITOR_UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:MIMONITOR_UPDATE_SIGNING_KEY)) {
+            Write-Host 'MIMONITOR_UPDATE_SIGNING_KEY secret is not configured; building without embedded update public key.'
+            "enabled=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($env:MIMONITOR_UPDATE_SIGNING_KEY.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'MIMONITOR_UPDATE_SIGNING_KEY must be a 64-character hex Ed25519 seed'
+          }
+          cargo build --locked --example release_manifest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $signerExe = 'target/debug/examples/release_manifest.exe'
+          if (-not (Test-Path -LiteralPath $signerExe -PathType Leaf)) { throw "Missing signer: $signerExe" }
+          $pubKey = (& $signerExe public-key | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $pubKey -cnotmatch '^[0-9a-f]{64}$') { throw 'Failed to derive Ed25519 public key' }
+          "enabled=true" >> $env:GITHUB_OUTPUT
+          "path=$signerExe" >> $env:GITHUB_OUTPUT
+          "public_key=$pubKey" >> $env:GITHUB_OUTPUT
+
       # package.ps1 calls build.ps1 -Release (cargo build --locked).
       # No test, check, PR, branch or scheduled workflow is configured.
       - name: Build and package
         id: package
+        env:
+          MIMONITOR_UPDATE_PUBLIC_KEY: ${{ steps.signer.outputs.public_key }}
         run: |
           $ErrorActionPreference = 'Stop'
           # Tags may contain slashes or characters invalid in Windows filenames.
           $version = ($env:GITHUB_REF_NAME -replace '^[vV](?=.)', '') -replace '[^a-zA-Z0-9._-]', '-'
           $version = $version.Trim('-', '_', '.')
           if (-not $version) { throw 'Tag does not produce a usable package version' }
+          $env:APP_VERSION = $version
           ./scripts/package.ps1 -Version $version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = "dist/single-exe-v$version/MimonitorToolbox.exe"
@@ -60,11 +87,28 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           "### MimonitorToolbox.exe`nSHA256: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Sign release update manifest
+        id: sign
+        if: steps.signer.outputs.enabled == 'true'
+        env:
+          SIGNER_EXE: ${{ steps.signer.outputs.path }}
+          RELEASE_EXE: ${{ steps.package.outputs.exe }}
+          RELEASE_VERSION: ${{ steps.package.outputs.version }}
+          MIMONITOR_UPDATE_SIGNING_KEY: ${{ secrets.MIMONITOR_UPDATE_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifestOut = "dist/mimonitor-update-manifest-v$($env:RELEASE_VERSION).json"
+          if (Test-Path -LiteralPath $manifestOut) { Remove-Item -LiteralPath $manifestOut -Force }
+          & $env:SIGNER_EXE sign $env:RELEASE_VERSION $env:RELEASE_EXE $manifestOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "manifest=$manifestOut" >> $env:GITHUB_OUTPUT
+
       - name: Publish the standalone EXE to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_EXE: ${{ steps.package.outputs.exe }}
+          SIGNED_MANIFEST: ${{ steps.sign.outputs.manifest }}
         run: |
-          ./scripts/publish-release.ps1 -Tag $env:GITHUB_REF_NAME -ExePath $env:RELEASE_EXE -Repository $env:GH_REPO -CommitSha $env:GITHUB_SHA
+          ./scripts/publish-release.ps1 -Tag $env:GITHUB_REF_NAME -ExePath $env:RELEASE_EXE -Repository $env:GH_REPO -CommitSha $env:GITHUB_SHA -SignedManifestPath $env:SIGNED_MANIFEST
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

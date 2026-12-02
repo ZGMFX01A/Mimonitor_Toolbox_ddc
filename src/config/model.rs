@@ -161,6 +161,18 @@ pub struct AppConfig {
     pub preset_snapshot: Option<HashMap<String, serde_json::Value>>,
     #[serde(default)]
     pub active_preset_id: Option<String>,
+    /// 是否启用后台周期自动检查并下载安装已签名更新
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    /// 可选 HTTPS 更新加速镜像前缀列表（镜像仅传输字节，Ed25519 + SHA-256 校验不变）
+    #[serde(default = "default_update_mirrors")]
+    pub update_mirrors: Vec<String>,
+    /// 自动更新完成后首次启动是否提示版本更新说明
+    #[serde(default = "default_true")]
+    pub show_release_notes_on_update: bool,
+    /// 已展示过更新说明的最新版本号，避免重复弹窗/提醒
+    #[serde(default)]
+    pub last_seen_release_notes_version: String,
 
     /// 保留未知扩展字段，防止旧版或第三方注入的字段在重新序列化时丢失
     #[serde(flatten)]
@@ -169,6 +181,10 @@ pub struct AppConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_update_mirrors() -> Vec<String> {
+    vec![crate::update::DEFAULT_MIRROR.to_string()]
 }
 
 fn default_local_dimming_last_value() -> i32 {
@@ -211,6 +227,10 @@ impl Default for AppConfig {
             auto_tasks: Vec::new(),
             preset_snapshot: None,
             active_preset_id: None,
+            auto_update: true,
+            update_mirrors: default_update_mirrors(),
+            show_release_notes_on_update: true,
+            last_seen_release_notes_version: String::new(),
             extra: HashMap::new(),
         }
     }

@@ -3,7 +3,10 @@ use gpui::{div, rgb, Context, Div, Entity, IntoElement, Render, WeakEntity, Wind
 use std::sync::Arc;
 
 use crate::adb::AdbDeviceState;
-use crate::device::picture::{get_picture_scene_name, PictureParametersState, PictureSliderParam};
+use crate::device::picture::{
+    get_picture_scene_name, is_hdr_picture_mode, PictureModePreset, PictureParametersState,
+    PictureSliderParam,
+};
 use crate::message::{AppCommand, MessageBus};
 use crate::ui::components::{
     action_button, badge, card_container, option_button, ContinuousSlider,
@@ -31,8 +34,11 @@ pub struct PicturePage {
     pub status_message: Option<String>,
     pub is_error: bool,
 
-    // 画面模式预设
+    // 画面模式预设与 HDR/JNI 同步元数据
     pub confirmed_mode: Option<i32>,
+    pub confirmed_preset_scenario: Option<i32>,
+    pub confirmed_hdr_active: Option<bool>,
+    pub last_jni_synced: bool,
     pub pending_mode: Option<i32>,
     pub mode_revision: u64,
     pub mode_awaiting_confirm: bool,
@@ -174,6 +180,9 @@ impl PicturePage {
             is_error: false,
 
             confirmed_mode: None,
+            confirmed_preset_scenario: None,
+            confirmed_hdr_active: None,
+            last_jni_synced: false,
             pending_mode: None,
             mode_revision: 0,
             mode_awaiting_confirm: false,
@@ -199,19 +208,25 @@ impl PicturePage {
 
     /// 主动触发后台异步读取硬件画面参数
     pub fn fetch_parameters(&mut self, cx: &mut Context<Self>) {
-        if !self.is_connected {
+        if !self.is_connected || self.is_fetching {
             return;
         }
         self.is_fetching = true;
         self.status_message = Some("正在读取硬件画面参数...".to_string());
         self.is_error = false;
 
-        let _ = self
+        if self
             .bus
             .cmd_sender
             .send(AppCommand::FetchPictureParameters {
                 generation: self.generation,
-            });
+            })
+            .is_err()
+        {
+            self.is_fetching = false;
+            self.status_message = Some("后台队列繁忙，请稍后重试".to_string());
+            self.is_error = true;
+        }
         cx.notify();
     }
 
@@ -343,6 +358,9 @@ impl PicturePage {
         if !self.is_connected {
             self.clear_all_pending(cx);
             self.confirmed_mode = None;
+            self.confirmed_preset_scenario = None;
+            self.confirmed_hdr_active = None;
+            self.last_jni_synced = false;
             self.confirmed_light_sensor = None;
             self.confirmed_local_dimming = None;
 
@@ -395,9 +413,22 @@ impl PicturePage {
             .update(cx, |view, cx| view.update_state(state.clone(), cx));
         self.is_fetching = false;
 
-        // 1. 画面模式确认逻辑
+        // 1. 画面模式确认逻辑（允许同一预设大类的硬件实际模式确认，避免 HDR/子预设下卡死在待确认）
+        self.confirmed_preset_scenario = state.preset_scenario;
+        self.confirmed_hdr_active = state.hdr_active;
+        self.last_jni_synced = state.jni_synced;
         if let Some(target) = self.pending_mode {
-            if state.mode == Some(target) {
+            let matched = state.mode.is_some_and(|actual| {
+                actual == target
+                    || [
+                        PictureModePreset::Standard,
+                        PictureModePreset::Game,
+                        PictureModePreset::Movie,
+                    ]
+                    .into_iter()
+                    .any(|p| p.matches_mtk_mode(target) && p.matches_mtk_mode(actual))
+            });
+            if matched {
                 self.confirmed_mode = state.mode;
                 self.pending_mode = None;
                 self.mode_awaiting_confirm = false;
@@ -436,7 +467,7 @@ impl PicturePage {
         Self::sync_slider_param(&mut self.hue, state.hue, cx);
         Self::sync_slider_param(&mut self.sharpness, state.sharpness, cx);
 
-        // 5. 状态提示
+        // 5. 状态提示（JNI 读取失败退回系统缓存时禁止绿标假报“参数读取完成”）
         let has_pending = self.pending_mode.is_some()
             || self.pending_light_sensor.is_some()
             || self.pending_local_dimming.is_some()
@@ -447,12 +478,16 @@ impl PicturePage {
             || self.hue.pending.is_some()
             || self.sharpness.pending.is_some();
 
-        if has_pending {
+        if !state.jni_synced {
+            self.status_message = Some("JNI 读取异常（当前为系统缓存值）".to_string());
+            self.is_error = true;
+        } else if has_pending {
             self.status_message = Some("部分参数仍在待确认中 (回读值尚未匹配)".to_string());
+            self.is_error = false;
         } else {
             self.status_message = Some("参数读取完成".to_string());
+            self.is_error = false;
         }
-        self.is_error = false;
         cx.notify();
     }
 
@@ -670,12 +705,21 @@ impl Render for PicturePage {
         let is_connected = self.is_connected;
         let is_fetching = self.is_fetching;
 
-        // 真实场景名展示逻辑
-        let scene_text = match self.confirmed_mode {
-            Some(m) => get_picture_scene_name(m),
-            None => "未知场景",
+        // 真实场景名展示逻辑（优先结合子预设场景解析出更精准的 OSD 名称）
+        let is_hdr = self.confirmed_hdr_active == Some(true)
+            || self.confirmed_mode.is_some_and(is_hdr_picture_mode);
+        let display_mode = PictureParametersState {
+            mode: self.confirmed_mode,
+            preset_scenario: self.confirmed_preset_scenario,
+            hdr_active: self.confirmed_hdr_active,
+            ..Default::default()
+        }
+        .effective_display_mode();
+        let scene_text = match display_mode {
+            Some(m) => format!("{} ({})", get_picture_scene_name(m), m),
+            None => "未知场景".to_string(),
         };
-        let is_scene_known = self.confirmed_mode.is_some();
+        let is_scene_known = display_mode.is_some();
 
         // 渲染顶部标题与刷新工具栏
         let header = div()
@@ -798,20 +842,22 @@ impl Render for PicturePage {
                     div()
                         .text_xs()
                         .text_color(rgb(ThemeColors::TEXT_MUTED()))
-                        .child(if is_connected {
-                            "设置已从显示器读取"
-                        } else {
+                        .child(if !is_connected {
                             "设备未连接 · 页面控件已禁用"
+                        } else if self.last_jni_synced {
+                            "硬件寄存器已实时同步"
+                        } else {
+                            "仅系统缓存值（JNI 未就绪）"
                         }),
                 ),
         );
 
-        // 2. 画面模式三组按钮 (标准 14、游戏 10、电影 9)
-        let active_mode_display = self.pending_mode.or(self.confirmed_mode);
-        let mode_buttons = [
-            (14, "标准模式 (14)"),
-            (10, "游戏模式 (10)"),
-            (9, "电影模式 (9)"),
+        // 2. 画面模式三组按钮（按当前 SDR/HDR 状态自动对齐 MTK 底层编号：SDR 14/10/9，HDR 18/16/17）
+        let active_mode_display = self.pending_mode.or(display_mode);
+        let mode_presets = [
+            PictureModePreset::Standard,
+            PictureModePreset::Game,
+            PictureModePreset::Movie,
         ];
 
         let mode_card = crate::ui::navigation::emphasis(card_container(), cx, "picture-mode")
@@ -821,20 +867,25 @@ impl Render for PicturePage {
                     .flex_row().flex_wrap().items_center()
                     .gap_2()
                     .child(div().text_sm().mr_2().child("画面模式"))
-                    .children(mode_buttons.into_iter().map(|(mode_val, label_str)| {
-                        let is_selected = active_mode_display == Some(mode_val);
-                        let is_pending_this = self.pending_mode == Some(mode_val);
+                    .children(mode_presets.into_iter().map(|preset| {
+                        let target_val = preset.target_mtk_mode(is_hdr);
+                        let is_selected =
+                            active_mode_display.is_some_and(|m| preset.matches_mtk_mode(m));
+                        let is_pending_this =
+                            self.pending_mode.is_some_and(|m| preset.matches_mtk_mode(m));
+                        let label_str =
+                            format!("{} ({})", preset.display_label(is_hdr), target_val);
                         let full_label = if is_pending_this {
                             format!("{} [待确认]", label_str)
                         } else {
-                            label_str.to_string()
+                            label_str
                         };
 
                         div()
-                            .id(("btn_picture_mode", mode_val as usize))
+                            .id(("btn_picture_mode", target_val as usize))
                             .child(option_button(full_label, is_selected, !is_connected))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_mode(mode_val, cx);
+                                this.set_mode(target_val, cx);
                             }))
                     })),
             )
@@ -842,12 +893,15 @@ impl Render for PicturePage {
                 div()
                     .text_xs()
                     .text_color(rgb(ThemeColors::TEXT_MUTED()))
-                    .child(if let Some(m) = self.confirmed_mode {
-                        if !matches!(m, 14 | 10 | 9) {
+                    .child(if let Some(m) = display_mode {
+                        let matched_any = mode_presets.iter().any(|p| p.matches_mtk_mode(m));
+                        if !matched_any {
                             format!(
                                 "提示：当前显示器处于扩展模式 [{}]，未激活标准三档预设。",
                                 get_picture_scene_name(m)
                             )
+                        } else if is_hdr {
+                            "当前处于 HDR 信号：快捷按钮将自动切换到对应的 HDR 标准 / HDR 游戏 / HDR 电影模式。".to_string()
                         } else {
                             "支持在日常办公标准、低延迟游戏与高动态电影预设间直接切换。".to_string()
                         }

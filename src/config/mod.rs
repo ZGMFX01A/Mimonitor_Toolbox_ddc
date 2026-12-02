@@ -18,6 +18,7 @@ pub fn migration_blocked() -> bool {
 }
 
 static CONFIG_INSTANCE: RwLock<Option<Arc<AppConfig>>> = RwLock::new(None);
+static CONFIG_INIT_LOCK: Mutex<()> = Mutex::new(());
 static CONFIG_SAVE_LOCK: Mutex<()> = Mutex::new(());
 static CONFIG_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -122,7 +123,14 @@ pub fn load_settings_from_path(path: &Path) -> AppConfig {
 
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
-        Err(_) => return AppConfig::default(),
+        Err(error) => {
+            crate::logger::log_info(&format!(
+                "读取配置文件失败 ({}): {}，已回退默认配置",
+                path.display(),
+                error
+            ));
+            return AppConfig::default();
+        }
     };
 
     // 1. 尝试直接反序列化
@@ -240,6 +248,26 @@ pub fn load_settings_from_path(path: &Path) -> AppConfig {
                 "active_preset_id" => {
                     fallback.active_preset_id = v.as_str().map(|s| s.to_string());
                 }
+                "auto_update" => {
+                    if let Some(b) = v.as_bool() {
+                        fallback.auto_update = b;
+                    }
+                }
+                "update_mirrors" => {
+                    if let Ok(list) = serde_json::from_value::<Vec<String>>(v) {
+                        fallback.update_mirrors = list;
+                    }
+                }
+                "show_release_notes_on_update" => {
+                    if let Some(b) = v.as_bool() {
+                        fallback.show_release_notes_on_update = b;
+                    }
+                }
+                "last_seen_release_notes_version" => {
+                    if let Some(s) = v.as_str() {
+                        fallback.last_seen_release_notes_version = s.to_string();
+                    }
+                }
                 _ => {
                     extra.insert(k, v);
                 }
@@ -247,6 +275,21 @@ pub fn load_settings_from_path(path: &Path) -> AppConfig {
         }
         fallback.extra = extra;
         return fallback;
+    }
+
+    // JSON 结构彻底损坏时保留损坏现场备份，避免后续写入静默覆盖丢失用户数据
+    if !content.trim().is_empty() {
+        let corrupt_name = format!(
+            "config.json.corrupt.{}",
+            chrono::Local::now().format("%Y%m%d_%H%M%S")
+        );
+        let corrupt_path = path.with_file_name(corrupt_name);
+        let _ = fs::copy(path, &corrupt_path);
+        crate::logger::log_info(&format!(
+            "配置文件 JSON 语法损坏 ({})，已备份至 {} 并回退默认配置",
+            path.display(),
+            corrupt_path.display()
+        ));
     }
 
     AppConfig::default()
@@ -279,7 +322,23 @@ pub fn save_settings_to_path(path: &Path, config: &AppConfig) -> Result<(), Conf
         return Err(ConfigError::Io(e));
     }
 
-    if let Err(e) = fs::rename(&temp_path, path) {
+    // Windows 下杀毒软件或并发读取可能短暂锁定目标文件，执行短退避重试
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&temp_path, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (attempt + 1)));
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
         let _ = fs::remove_file(&temp_path);
         return Err(ConfigError::Io(e));
     }
@@ -287,8 +346,16 @@ pub fn save_settings_to_path(path: &Path, config: &AppConfig) -> Result<(), Conf
     Ok(())
 }
 
-/// 加载配置（具备旧版本配置自动无损迁移与备份机制）
+/// 加载配置（具备旧版本配置自动无损迁移与备份机制，初始化过程互斥防并发迁移竞态）
 pub fn load_settings() -> Arc<AppConfig> {
+    {
+        let reader = CONFIG_INSTANCE.read();
+        if let Some(cfg) = reader.as_ref() {
+            return cfg.clone();
+        }
+    }
+
+    let _init_guard = CONFIG_INIT_LOCK.lock();
     {
         let reader = CONFIG_INSTANCE.read();
         if let Some(cfg) = reader.as_ref() {
@@ -344,8 +411,7 @@ pub fn load_settings() -> Arc<AppConfig> {
     arc
 }
 
-/// 保存并更新配置
-pub fn save_settings(config: &AppConfig) -> Result<(), ConfigError> {
+fn save_settings_locked(config: &AppConfig) -> Result<(), ConfigError> {
     if crate::lifecycle::ui_client().is_some() {
         return Err(ConfigError::Io(std::io::Error::other("界面进程必须通过后台更新配置")));
     }
@@ -359,6 +425,12 @@ pub fn save_settings(config: &AppConfig) -> Result<(), ConfigError> {
     let mut writer = CONFIG_INSTANCE.write();
     *writer = Some(Arc::new(config.clone()));
     Ok(())
+}
+
+/// 保存并更新配置
+pub fn save_settings(config: &AppConfig) -> Result<(), ConfigError> {
+    let _guard = CONFIG_UPDATE_LOCK.lock();
+    save_settings_locked(config)
 }
 
 /// Serialize read-modify-save operations so independent pages preserve one another's fields.
@@ -388,7 +460,7 @@ fn commit_update(before: &AppConfig, after: &AppConfig) -> Result<Arc<AppConfig>
         // newer background update which may have arrived after this reply.
         Ok(load_settings())
     } else {
-        save_settings(after)?;
+        save_settings_locked(after)?;
         Ok(Arc::new(after.clone()))
     }
 }

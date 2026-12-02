@@ -29,9 +29,9 @@ pub struct PhysicalAdapterInfo {
     pub subnets: Vec<(Ipv4Addr, u8)>,
 }
 
-/// 检查型号是否属于 MiTV 系列设备
+/// 检查型号是否属于小米/Redmi 显示器设备（统一复用 adb::is_mitv_model）
 pub fn is_mitv_model(model: &str) -> bool {
-    model.to_lowercase().contains("mitv")
+    crate::adb::is_mitv_model(model)
 }
 
 /// 将 PWSTR 转换为标准 Rust String
@@ -47,26 +47,16 @@ unsafe fn pwstr_to_string(pwstr: PWSTR) -> String {
     String::from_utf16_lossy(slice)
 }
 
-/// 枚举本机真实物理网络适配器与 IPv4 网段
+/// 枚举本机网络适配器与 IPv4 网段
 pub fn enumerate_windows_physical_adapters() -> Vec<PhysicalAdapterInfo> {
     let mut adapters = Vec::new();
     let mut buf_len = 16384u32;
-    let mut buffer: Vec<u8> = vec![0; buf_len as usize];
+    // 使用 u64 缓冲区满足 IP_ADAPTER_ADDRESSES_LH 的 8 字节对齐要求，避免未对齐强转 UB
+    let mut buffer: Vec<u64> = vec![0; (buf_len as usize).div_ceil(std::mem::size_of::<u64>())];
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut ret = unsafe {
-        GetAdaptersAddresses(
-            AF_INET.0 as u32,
-            flags,
-            None,
-            Some(buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-            &mut buf_len,
-        )
-    };
-
-    if ret == 111 {
-        // ERROR_BUFFER_OVERFLOW
-        buffer.resize(buf_len as usize, 0);
+    let mut ret = 0u32;
+    for _ in 0..3 {
         ret = unsafe {
             GetAdaptersAddresses(
                 AF_INET.0 as u32,
@@ -76,10 +66,20 @@ pub fn enumerate_windows_physical_adapters() -> Vec<PhysicalAdapterInfo> {
                 &mut buf_len,
             )
         };
+        if ret != 111 {
+            break;
+        }
+        // ERROR_BUFFER_OVERFLOW: 按系统返回长度重新分配 8 字节对齐缓冲
+        buffer.resize(
+            (buf_len as usize).div_ceil(std::mem::size_of::<u64>()),
+            0,
+        );
     }
 
-    if ret != 0 {
-        crate::logger::log_info(&format!("GetAdaptersAddresses 调用返回错误码: {}", ret));
+    if ret != 0 || buf_len == 0 {
+        if ret != 0 {
+            crate::logger::log_info(&format!("GetAdaptersAddresses 调用返回错误码: {}", ret));
+        }
         return adapters;
     }
 
@@ -109,8 +109,12 @@ pub fn enumerate_windows_physical_adapters() -> Vec<PhysicalAdapterInfo> {
             while !unicast_ptr.is_null() {
                 let unicast = unsafe { &*unicast_ptr };
                 let sockaddr_ptr = unicast.Address.lpSockaddr;
-                if !sockaddr_ptr.is_null() && unsafe { (*sockaddr_ptr).sa_family == AF_INET } {
-                    let sin = unsafe { &*(sockaddr_ptr as *const SOCKADDR_IN) };
+                let sockaddr_len = unicast.Address.iSockaddrLength as usize;
+                if !sockaddr_ptr.is_null()
+                    && sockaddr_len >= std::mem::size_of::<SOCKADDR_IN>()
+                    && unsafe { (*sockaddr_ptr).sa_family == AF_INET }
+                {
+                    let sin = unsafe { std::ptr::read_unaligned(sockaddr_ptr as *const SOCKADDR_IN) };
                     let ip_bytes = unsafe { sin.sin_addr.S_un.S_addr.to_ne_bytes() };
                     let ip = Ipv4Addr::from(ip_bytes);
                     if !ip.is_loopback() && !ip.is_link_local() {
@@ -158,30 +162,37 @@ pub fn build_scan_ip_targets(
 ) -> Vec<Ipv4Addr> {
     let mut targets = std::collections::BTreeSet::new();
 
-    // 1. 遍历通过物理网卡识别出的子网
+    // 1. 遍历通过物理网卡识别出的子网（若配置了 scan_force_devices，强制放行匹配网卡）
+    let local_ips: std::collections::HashSet<Ipv4Addr> = adapters
+        .iter()
+        .flat_map(|a| a.ip_addresses.iter().copied())
+        .collect();
     for adapter in adapters {
-        let is_blocked = block_devices.iter().any(|b| {
-            !b.is_empty()
-                && (adapter.friendly_name.contains(b)
-                    || adapter.description.contains(b)
-                    || adapter.name.contains(b))
-        });
-        if is_blocked {
-            continue;
-        }
-
-        let _is_forced = force_devices.iter().any(|f| {
+        let is_forced = force_devices.iter().any(|f| {
             !f.is_empty()
                 && (adapter.friendly_name.contains(f)
                     || adapter.description.contains(f)
                     || adapter.name.contains(f))
         });
+        let is_blocked = !is_forced
+            && block_devices.iter().any(|b| {
+                !b.is_empty()
+                    && (adapter.friendly_name.contains(b)
+                        || adapter.description.contains(b)
+                        || adapter.name.contains(b))
+            });
+        if is_blocked {
+            continue;
+        }
 
-        // 默认扫描 /24 网段
+        // 默认扫描 /24 网段，跳过本机自身 IP
         for &(ip, _prefix) in &adapter.subnets {
             let octets = ip.octets();
             for last in 1..=254 {
-                targets.insert(Ipv4Addr::new(octets[0], octets[1], octets[2], last));
+                let candidate = Ipv4Addr::new(octets[0], octets[1], octets[2], last);
+                if !local_ips.contains(&candidate) {
+                    targets.insert(candidate);
+                }
             }
         }
     }
