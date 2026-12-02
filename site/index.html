@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Mimonitor 工具箱 · 小米显示器控制与 Windows 多屏 DDC/CI 调光</title>
+  <meta name="description" content="不用按显示器按键。Mimonitor 工具箱支持 Redmi G Pro 27U 等小米显示器调光与画面精调，也能在 Windows 托盘分别调节多台 DDC/CI 外接屏亮度。Rust + GPUI，单文件免安装。">
+  <link rel="canonical" href="https://zgmfx01a.github.io/Mimonitor_Toolbox_ddc/">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="Mimonitor 工具箱">
+  <meta property="og:title" content="Mimonitor 工具箱 · 不用伸手找按键">
+  <meta property="og:description" content="用鼠标调显示器。小米 / Redmi 画面精调，Windows 多屏 DDC/CI 亮度控制。">
+  <meta property="og:url" content="https://zgmfx01a.github.io/Mimonitor_Toolbox_ddc/">
+  <meta property="og:image" content="https://zgmfx01a.github.io/Mimonitor_Toolbox_ddc/assets/social.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Mimonitor 工具箱：Windows 多屏亮度与小米 / Redmi 显示器控制">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/icon.ico" sizes="any">
+  <link rel="stylesheet" href="style.css">
+  <script>
+    try {
+      if (localStorage.getItem('mimonitor-site-theme') === 'light') document.documentElement.dataset.theme = 'light';
+    } catch {}
+  </script>
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">跳到正文</a>
+  <header class="topbar">
+    <div class="nav-shell">
+      <a class="brand" href="#" aria-label="Mimonitor 工具箱，返回顶部"><img src="assets/icon.png" width="32" height="32" alt=""><span>Mimonitor <small>工具箱</small></span></a>
+      <nav aria-label="主导航">
+        <a href="#experience">交互体验</a><a href="#features">功能一览</a><a href="#preview">界面预览</a><a href="#start">快速上手</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="icon-button theme-toggle" id="theme-toggle" type="button" aria-label="浅色主题" aria-pressed="false"><svg class="icon sun-icon" aria-hidden="true"><use href="assets/icons.svg#sun"/></svg><svg class="icon moon-icon" aria-hidden="true"><use href="assets/icons.svg#moon"/></svg></button>
+        <a class="github-button" href="https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc" aria-label="GitHub 源码"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#github"/></svg><span>GitHub</span></a>
+      </div>
+    </div>
+  </header>
+  <main id="content">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">不用伸手找按键，<br><em>坐在电脑前就能调显示器。</em></h1>
+        <p>一个托盘面板，分别调节每块屏幕的亮度。<br class="wide-only">连接小米 / Redmi，还能精调画面、切换场景和屏幕灯。</p>
+        <div class="hero-actions">
+          <a class="button primary" id="download" href="https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/releases"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#download"/></svg><span>下载 Windows 版</span><span id="release-tag" class="release-tag" hidden></span></a>
+          <a class="button secondary" href="https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#github"/></svg> GitHub 源码</a>
+          <a class="quiet-link" href="https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/issues">反馈问题</a>
+        </div>
+        <ul class="hero-meta" aria-label="运行环境">
+          <li><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#windows"/></svg>Windows 10 / 11 x64</li><li>Rust + GPUI</li><li>单文件免安装</li>
+        </ul>
+      </div>
+
+      <div id="experience" class="workbench" aria-label="显示器工作台">
+        <div class="workbench-bar">
+          <div class="tabs stage-tabs" role="tablist" aria-label="工作台视图" data-tabs>
+            <button type="button" id="demo-tab" role="tab" aria-selected="true" aria-controls="demo-panel"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#sliders"/></svg>交互体验</button>
+            <button type="button" id="hero-shot-tab" role="tab" aria-selected="false" aria-controls="hero-shot-panel" tabindex="-1"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#image"/></svg>实机截图</button>
+          </div>
+          <span class="workbench-status"><i></i><span id="workbench-status-text">网页模拟 · 不连接设备</span></span>
+        </div>
+        <div id="demo-panel" role="tabpanel" aria-labelledby="demo-tab">
+          <div class="demo-layout">
+            <div class="desk" aria-label="主副屏亮度与主屏下边框灯光预览">
+              <div class="monitor-set" aria-hidden="true">
+                <div class="monitor main-monitor" id="main-monitor">
+                  <div class="monitor-label"><b>01</b> Redmi G Pro 27U</div>
+                  <div class="monitor-housing">
+                    <div class="monitor-frame">
+                      <div class="screen-surface">
+                        <div class="display" id="main-display"></div>
+                        <div class="osd crosshair" id="osd-crosshair" hidden><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#close"/></svg></div>
+                        <div class="osd fps" id="osd-fps" hidden>FPS <b>144</b></div>
+                        <div class="osd refresh" id="osd-refresh" hidden><b>320</b> Hz</div>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="monitor-neck"></div><div class="monitor-foot"></div>
+                </div>
+                <div class="monitor side-monitor">
+                  <div class="monitor-label"><b>02</b> DDC/CI</div>
+                  <div class="monitor-frame"><div class="display" id="side-display"></div></div>
+                  <div class="monitor-neck"></div><div class="monitor-foot"></div>
+                </div>
+              </div>
+              <div class="desk-floor" aria-hidden="true"></div>
+              <p class="desk-caption"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#clock"/></svg> <span id="scene-status" aria-live="polite">18:00 恢复原画面 · 演示</span></p>
+            </div>
+
+            <div class="tray">
+              <div class="tray-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#sliders"/></svg><h2>托盘调光</h2><span>双屏</span></div>
+              <div class="tray-sliders">
+                <label for="main-range"><span>主屏背光</span><output id="main-value" for="main-range">72%</output></label>
+                <input type="range" id="main-range" min="0" max="100" value="72" style="--fill:72%">
+                <label for="side-range"><span>副屏 DDC/CI 亮度</span><output id="side-value" for="side-range">54%</output></label>
+                <input type="range" id="side-range" min="0" max="100" value="54" style="--fill:54%">
+              </div>
+              <div class="tray-group" role="group" aria-labelledby="preset-label">
+                <b id="preset-label">场景预设</b>
+                <div class="pills">
+                  <button type="button" data-scene="day" aria-pressed="true">白天办公</button>
+                  <button type="button" data-scene="night" aria-pressed="false">深夜观影</button>
+                  <button type="button" data-scene="game" aria-pressed="false">电竞高刷</button>
+                </div>
+              </div>
+              <div class="tray-group light-controls" role="group" aria-labelledby="light-label">
+                <b id="light-label">屏幕灯 <span id="light-value">暖白</span></b>
+                <div class="swatches">
+                  <button type="button" data-light="warm" style="--swatch:#ffbd84" aria-label="暖白" aria-pressed="true"></button>
+                  <button type="button" data-light="neutral" style="--swatch:#f5eedb" aria-label="中性白" aria-pressed="false"></button>
+                  <button type="button" data-light="cool" style="--swatch:#a1cfff" aria-label="冷白" aria-pressed="false"></button>
+                  <button type="button" data-light="violet" style="--swatch:#cfabff" aria-label="暮紫" aria-pressed="false"></button>
+                </div>
+              </div>
+              <div class="tray-group osd-controls" role="group" aria-labelledby="osd-label">
+                <b id="osd-label">游戏 OSD</b>
+                <div class="pills">
+                  <button type="button" data-osd="crosshair" aria-pressed="false">动态准星</button>
+                  <button type="button" data-osd="fps" aria-pressed="false">FPS 帧率</button>
+                  <button type="button" data-osd="refresh" aria-pressed="false">320Hz</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="stage-note"><span>画面仅作演示；普通 DDC/CI 外接屏实际只调亮度。</span></div>
+        </div>
+        <div class="shot-panel" id="hero-shot-panel" role="tabpanel" aria-labelledby="hero-shot-tab" hidden>
+          <div class="shot-toggle pills" role="group" aria-label="实机截图外观" data-shot-picker>
+            <button type="button" data-shot="dark" aria-pressed="true">深色主界面</button>
+            <button type="button" data-shot="light" aria-pressed="false">浅色托盘</button>
+          </div>
+          <div class="stage-shot">
+            <a class="shot-link" href="assets/picture-dark.png" data-shot-view="dark" data-zoom><img src="assets/picture-dark.png" alt="Mimonitor 工具箱深色主界面：画面模式与 MiniLED 分区控光" width="1312" height="913" loading="lazy" decoding="async"></a>
+            <a class="shot-link" href="assets/brightness-light.png" data-shot-view="light" data-zoom hidden><img src="assets/brightness-light.png" alt="Mimonitor 工具箱浅色托盘面板：小米屏背光与普通外接屏亮度" width="502" height="673" loading="lazy" decoding="async"></a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="compatibility" class="wrap section compatibility" aria-labelledby="compat-title">
+      <div class="section-head">
+        <h2 id="compat-title">你的显示器，能调什么？</h2>
+        <p>普通外接屏用 DDC/CI 调亮度；支持设备指令的小米 / Redmi 屏用局域网 ADB 解锁更多。</p>
+      </div>
+      <div class="compat-layout">
+        <div class="compat-tabs" role="tablist" aria-label="按显示器类型查看能力" aria-orientation="vertical" data-tabs>
+          <button type="button" id="ddc-tab" role="tab" aria-selected="true" aria-controls="ddc-panel">
+            <span class="compat-symbol"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#monitor"/></svg></span><span><strong>普通外接屏</strong><small>DDC/CI · 多屏亮度</small></span>
+          </button>
+          <button type="button" id="adb-tab" role="tab" aria-selected="false" aria-controls="adb-panel" tabindex="-1">
+            <span class="compat-symbol"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chip"/></svg></span><span><strong>小米 / Redmi</strong><small>局域网 ADB · 进阶控制</small></span>
+          </button>
+        </div>
+        <div class="compat-detail" id="ddc-panel" role="tabpanel" aria-labelledby="ddc-tab" tabindex="0">
+          <h3>只调亮度，就够方便。</h3>
+          <p>在显示器 OSD 中开启 DDC/CI，在同一托盘面板分别调节每台可用外接屏的亮度。不用联网，也不用开启 ADB。</p>
+          <div class="tag-row"><span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#check"/></svg>无网络要求</span><span><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#check"/></svg>各屏独立</span><span>仅亮度</span></div>
+          <p class="compat-note">兼容性与显示器、显卡驱动、视频接口及转接方式有关。</p>
+        </div>
+        <div class="compat-detail" id="adb-panel" role="tabpanel" aria-labelledby="adb-tab" tabindex="0" hidden>
+          <h3>从画面到设备，都能细调。</h3>
+          <p>以 Redmi G Pro 27U 为例，同一局域网开启 ADB 调试后，可控制精密控光、HDR 色调映射、RGB 增益、游戏辅助、信号源与屏幕灯。</p>
+          <div class="tag-row"><span>显示器桌面</span><span>虚拟遥控器</span><span>ADB Guardian</span></div>
+          <p class="compat-note">实际可用项取决于型号、固件与当前画面模式。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="features" class="wrap section" aria-labelledby="features-title">
+      <div class="section-head">
+        <h2 id="features-title">从一格亮度，到整套画面。</h2>
+        <p>常用调节留在手边，进阶控制按需展开。</p>
+      </div>
+      <div class="bento">
+        <article class="tile picture-tile" data-spotlight>
+          <div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#sliders"/></svg><h3>画面精调，顺手存成预设</h3></div>
+          <p>背光、黑位、对比度、饱和度、色调、锐度，加上色温、RGB 增益、色域、精密控光与 HDR 色调映射。进入「编辑画面」，调节成功后自动写回当前预设。</p>
+          <div class="color-chart" aria-hidden="true">
+            <div class="color-bar temperature"><span>色温</span><i></i><b>暖</b></div>
+            <div class="color-bar red"><span>R</span><i></i><b>1,180</b></div>
+            <div class="color-bar green"><span>G</span><i></i><b>1,052</b></div>
+            <div class="color-bar blue"><span>B</span><i></i><b>980</b></div>
+          </div>
+        </article>
+        <article class="tile timer-tile" data-spotlight>
+          <div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#clock"/></svg><h3>定时切换，到点还原</h3></div>
+          <p>保持工具箱运行并连接显示器，按时段自动应用画面预设。支持跨午夜，任务结束恢复进入任务前的设置。</p>
+          <div class="timeline">
+            <label for="time-range"><span>24 小时演示</span><output id="time-value" for="time-range">22:00</output></label>
+            <input id="time-range" type="range" min="0" max="24" value="22" aria-valuetext="22:00">
+            <div class="time-ticks" aria-hidden="true"><span>00</span><span>06</span><span>12</span><span>18</span><span>24</span></div>
+            <span id="time-status" class="timeline-status">已应用夜间预设 · 01:00 恢复</span>
+          </div>
+        </article>
+        <article class="tile runtime-tile" data-spotlight>
+          <div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chip"/></svg><h3>界面随开随用，后台轻驻</h3></div>
+          <p>一个 EXE，不必另装运行库。关闭到托盘时结束 UI 进程，释放窗口与绘图资源；后台保留设备连接、快捷键和定时任务。</p>
+          <div class="processes" id="processes">
+            <div class="process ui-process"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#monitor"/></svg><div><b>GPUI 界面</b><span id="ui-state">运行中 · 窗口与绘图</span></div></div>
+            <div class="process host-process"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chip"/></svg><div><b>托盘后台</b><span>运行中 · 快捷键与定时任务</span></div></div>
+          </div>
+          <button type="button" id="process-toggle" class="mini-button" aria-pressed="false">模拟关闭到托盘</button>
+        </article>
+        <article class="tile safety-tile" data-spotlight>
+          <div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#lock"/></svg><h3>读不到，就不覆盖</h3></div>
+          <p>未知参数会锁定相关写入，避免默认值覆盖原设置。心跳异常先复核；确认断线后自动重连。</p>
+          <div class="safe-diagram" aria-label="未知参数锁定；心跳异常、复核、确认后重连">
+            <span class="lock-chip"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#lock"/></svg>未知值 · 写入锁定</span>
+            <svg class="heartbeat" viewBox="0 0 240 27" preserveAspectRatio="none" aria-hidden="true"><path d="M0 17h60l9-6 9 8 10-17 11 23 9-8h45l7-4 7 4h73"/></svg>
+            <ul><li>心跳异常</li><li>复核</li><li>重连</li></ul>
+          </div>
+        </article>
+        <article class="tile keys-tile" data-spotlight>
+          <div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#keyboard"/></svg><h3>一键改变手边的屏</h3></div>
+          <p>从托盘逐屏调光，也可为小米 / Redmi 的背光、色彩增益等参数设置多组全局快捷键，或绑定画面模式、信号源切换。</p>
+          <div class="key-demo" aria-label="自定义快捷键示例：Ctrl 加 Alt 加向上方向键"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>↑</kbd><span>背光增加 · 示例</span></div>
+        </article>
+        <article class="tile tools-tile" data-spotlight>
+          <div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#gamepad"/></svg><h3>从游戏 OSD 到设备维护</h3></div>
+          <p>打开准星、帧率显示或计时器，切换输入与屏幕灯。显示器可切换标准、长辈、办公 / 会议桌面并回读确认，也能检测与部署 ADB Guardian、重启设备。</p>
+          <ul class="tool-matrix">
+            <li><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#gamepad"/></svg>FreeSync / 320Hz</li><li><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#connector"/></svg>HDMI / DP / Type-C</li><li><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#sun"/></svg>屏幕灯</li>
+            <li><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#remote"/></svg>虚拟遥控器</li><li><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#package"/></svg>APK 安装</li><li><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#terminal"/></svg>ADB 终端</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section id="preview" class="wrap section" aria-labelledby="preview-title">
+      <div class="section-head preview-head">
+        <div><h2 id="preview-title">实机界面</h2><p>深色、浅色，或跟随系统。选择常驻托盘，也能随时打开完整界面。</p></div>
+        <div class="shot-toggle pills" role="group" aria-label="切换实机界面截图" data-shot-picker>
+          <button type="button" data-shot="dark" aria-pressed="true">深色主界面</button>
+          <button type="button" data-shot="light" aria-pressed="false">浅色托盘</button>
+        </div>
+      </div>
+      <div class="gallery">
+        <figure data-shot-view="dark">
+          <a class="shot-link" href="assets/picture-dark.png" data-zoom><img src="assets/picture-dark.png" alt="Mimonitor 工具箱深色主界面：画面模式与 MiniLED 分区控光" width="1312" height="913" loading="lazy" decoding="async"><span class="zoom-button"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#expand"/></svg>放大查看</span></a>
+          <figcaption><b>画面精调</b><span>画面模式、自动光感与 MiniLED 分区控光</span></figcaption>
+        </figure>
+        <figure data-shot-view="light" hidden>
+          <a class="shot-link" href="assets/brightness-light.png" data-zoom><img src="assets/brightness-light.png" alt="Mimonitor 工具箱浅色托盘面板：小米屏背光与普通外接屏亮度" width="502" height="673" loading="lazy" decoding="async"><span class="zoom-button"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#expand"/></svg>放大查看</span></a>
+          <figcaption><b>托盘调光</b><span>小米屏背光与普通外接屏亮度分开调节</span></figcaption>
+        </figure>
+      </div>
+      <dialog id="lightbox" aria-label="实机截图大图">
+        <form method="dialog"><button class="icon-button" type="submit" aria-label="关闭大图" autofocus><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#close"/></svg></button></form>
+        <img id="lightbox-image" alt="">
+      </dialog>
+    </section>
+
+    <section id="start" class="wrap section" aria-labelledby="start-title">
+      <div class="section-head">
+        <h2 id="start-title">下载，连接，开始调。</h2>
+        <p>运行 <code>MimonitorToolbox.exe</code>，再按你的显示器类型连接。实机功能已在 Windows&nbsp;11 验证，Windows&nbsp;10 尚未实测。</p>
+      </div>
+      <div class="start-grid">
+        <article class="start-card"><div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#chip"/></svg><h3>小米 / Redmi 显示器</h3></div>
+          <ol><li><b>开启 ADB 调试</b>在显示器设置中开启，并让电脑与显示器接入同一局域网。</li>
+            <li><b>扫描并连接</b>单台候选会自动尝试连接，多台时请选择目标；也可手填 IP，端口固定为 5555。</li>
+            <li><b>在显示器上允许授权</b>首次出现 ADB 确认框时选择允许，然后回到工具箱。</li></ol>
+        </article>
+        <article class="start-card"><div class="tile-title"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#monitor"/></svg><h3>普通外接屏</h3></div>
+          <ol><li><b>开启 DDC/CI</b>在显示器的物理 OSD 菜单中找到并开启 DDC/CI。</li>
+            <li><b>从托盘打开亮度面板</b>也可点击主界面右上角的「亮度」。</li>
+            <li><b>拖动目标屏幕的滑杆</b>每台受支持的外接屏分别调节，无需网络或 ADB。</li></ol>
+        </article>
+      </div>
+      <div class="faq" aria-labelledby="faq-title">
+        <h3 id="faq-title">常见问题</h3>
+        <div>
+          <details name="faq"><summary>扫描不到小米 / Redmi 显示器怎么办？</summary><p>确认已开启 ADB 调试、电脑与显示器在同一子网，且路由器未开启 AP 隔离。扫描不到时可直接输入显示器 IP。若提示未授权，请先在显示器上允许，再重新连接。</p></details>
+          <details name="faq"><summary>为什么普通外接屏不能调色温或游戏辅助？</summary><p>工具箱对普通外接屏只开放 DDC/CI 亮度。画面精调、游戏辅助、信号源、屏幕灯等走小米 / Redmi 设备专用 ADB 指令，实际可用项依型号和固件而定。</p></details>
+          <details name="faq"><summary>配置文件和日志在哪？旧版配置会迁移吗？</summary><p>配置默认位于 <code>%LOCALAPPDATA%&#92;.mimonitor_toolbox_ddc&#92;config.json</code>，日志在同目录的 <code>logs</code> 文件夹。检测到旧版配置会先做安全备份再迁移；备份失败时进入只读保护并提示。</p></details>
+        </div>
+      </div>
+    </section>
+  </main>
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <div><a class="brand" href="#"><img src="assets/icon.png" width="30" height="30" alt=""><span>Mimonitor <small>工具箱</small></span></a><p>为 Windows 多屏桌面而做的开源工具。</p></div>
+      <nav aria-label="项目链接">
+        <a href="https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/blob/main/THIRD_PARTY_NOTICES.md">第三方许可</a>
+        <a href="https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/releases">Releases</a>
+        <a href="https://github.com/ZGMFX01A/Mimonitor_Toolbox_ddc/issues">Issues</a>
+        <!-- 其他开源项目主页链接放在这里。 -->
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

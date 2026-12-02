@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://zgmfx01a.github.io/Mimonitor_Toolbox_ddc/sitemap.xml
