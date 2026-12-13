@@ -40,6 +40,10 @@ impl SessionGeneration {
         (self.value.load(Ordering::Acquire) == generation).then(commit)
     }
 }
+fn tracks_game_revision(command: &AppCommand) -> bool {
+    is_game(command) || matches!(command, AppCommand::SetPictureMode { .. })
+}
+
 fn is_game(command: &AppCommand) -> bool {
     use AppCommand::*;
     matches!(
@@ -264,7 +268,7 @@ impl CommandSender {
             return Err(SendError(command));
         }
         let mut token = None;
-        let mut revision = if is_game(&command) {
+        let mut revision = if tracks_game_revision(&command) {
             if matches!(command, AppCommand::FetchGameParameters { .. }) {
                 GAME_REVISION.load(Ordering::Acquire)
             } else {
@@ -638,6 +642,7 @@ fn adb_loop(inbox: Arc<Inbox>, bus: MessageBus) {
     let mut scheduler = super::scheduler::SchedulerEngine::new();
     let mut shortcuts = super::shortcuts::Shortcuts::new();
     let mut hdr = crate::device::hdr::HdrMemory::new();
+    let mut crosshair = crate::device::game::CrosshairAutoTracker::new();
     let mut preset_sync = super::preset_sync::PresetSyncDebouncer::new();
     let mut retry: Option<ConnectionRecovery> = None;
     let mut session: Option<Envelope> = None;
@@ -681,6 +686,7 @@ fn adb_loop(inbox: Arc<Inbox>, bus: MessageBus) {
                         }
                         device = None;
                         preset_sync.clear();
+                        crosshair.clear();
                     }
                 }
             }
@@ -929,6 +935,7 @@ fn adb_loop(inbox: Arc<Inbox>, bus: MessageBus) {
             }
             AppCommand::DisconnectAdb | AppCommand::CancelConnection { .. } => {
                 preset_sync.clear();
+                crosshair.clear();
                 retry = None;
                 session = None;
                 if let Some(old) = device.take() {
@@ -950,7 +957,7 @@ fn adb_loop(inbox: Arc<Inbox>, bus: MessageBus) {
                     is_error: false,
                 });
                 let result = if let Some(dev) = device.as_ref() {
-                    execute(dev, &env.command, &bus, env.revision)
+                    execute(dev, &env.command, &bus, env.revision, &mut crosshair)
                 } else {
                     Err("设备未连接，请先连接显示器".into())
                 };
@@ -1061,11 +1068,79 @@ fn adb_loop(inbox: Arc<Inbox>, bus: MessageBus) {
     }
 }
 
+/// 在后台常驻层统一执行“准星仅在游戏模式生效”的自动隐藏/恢复，写入硬件确认成功后弹出半透明提醒。
+/// 若自动写入失败则不提前推进 tracker 状态，允许后续回读继续重试。
+fn reconcile_crosshair_linkage(
+    dev: &AdbDevice,
+    crosshair: &mut crate::device::game::CrosshairAutoTracker,
+    params: &mut crate::device::game::GameParameters,
+    generation: u64,
+    bus: &MessageBus,
+) {
+    use crate::device::game as g;
+    let cfg = crate::config::load_settings();
+    let Some(decision) = crosshair.plan(
+        generation,
+        params,
+        cfg.crosshair_game_mode_only,
+        cfg.crosshair_memory,
+    ) else {
+        crosshair.commit(generation, params);
+        return;
+    };
+    match decision {
+        g::CrosshairAutoDecision::Restore { index } => {
+            if let Err(error) = dev.transaction(|| g::set_front_sight(dev, index, true)) {
+                crate::logger::log_adb(&format!("后台自动恢复准星失败：{error}"));
+                return;
+            }
+            if let Ok(refreshed) = g::query_game_parameters(dev) {
+                *params = refreshed;
+                if params.front_sight_index == Some(index) {
+                    crosshair.commit(generation, params);
+                    let _ = bus.event_sender.send(AppEvent::AutoSwitchNotice {
+                        title: "已进入游戏模式".into(),
+                        detail: format!("准星已自动恢复为 样式 {index}"),
+                        target_device_name: crate::device::hdr::resolve_configured_device_name(),
+                        generation,
+                    });
+                }
+            }
+        }
+        g::CrosshairAutoDecision::HideAndRemember { previous_index } => {
+            if let Err(error) = dev.transaction(|| g::set_front_sight(dev, 0, false)) {
+                crate::logger::log_adb(&format!("后台自动隐藏准星失败：{error}"));
+                return;
+            }
+            if let Ok(updated) = crate::config::update_settings(|c| {
+                c.crosshair_memory = Some(previous_index);
+            }) {
+                let _ = bus
+                    .event_sender
+                    .send(AppEvent::ConfigUpdated((*updated).clone()));
+            }
+            if let Ok(refreshed) = g::query_game_parameters(dev) {
+                *params = refreshed;
+                if params.front_sight_index == Some(0) {
+                    crosshair.commit(generation, params);
+                    let _ = bus.event_sender.send(AppEvent::AutoSwitchNotice {
+                        title: "已退出游戏模式".into(),
+                        detail: "准星已自动隐藏".into(),
+                        target_device_name: crate::device::hdr::resolve_configured_device_name(),
+                        generation,
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn execute(
     dev: &AdbDevice,
     command: &AppCommand,
     bus: &MessageBus,
     read_revision: u64,
+    crosshair: &mut crate::device::game::CrosshairAutoTracker,
 ) -> Result<(), String> {
     use crate::device::{game as g, light as l, picture as p, remote as r, source as s};
     use AppCommand::*;
@@ -1088,9 +1163,9 @@ fn execute(
                 }
                 // Publish hardware readback before completing the request. Queuing a
                 // later fetch would acknowledge the write while the UI still has old data.
-                return execute(dev, &SetBacklight { value: *value as u32, generation: *generation }, bus, read_revision);
+                return execute(dev, &SetBacklight { value: *value as u32, generation: *generation }, bus, read_revision, crosshair);
             }
-            return execute(dev, &HotkeyCommit { param: *param, value: *value, generation: *generation }, bus, read_revision);
+            return execute(dev, &HotkeyCommit { param: *param, value: *value, generation: *generation }, bus, read_revision, crosshair);
         }
         HotkeyCommit {
             param,
@@ -1158,7 +1233,7 @@ fn execute(
                 }
                 return Ok(());
             }
-            return execute(dev, &next, bus, read_revision);
+            return execute(dev, &next, bus, read_revision, crosshair);
         }
         FetchBacklight { .. } => {
             let value = p::get_backlight(dev).map_err(fail)?;
@@ -1186,6 +1261,14 @@ fn execute(
             });
         }
         SetPictureMode { mode, revision, .. } => {
+            // 若开启准星游戏联动且后台尚未建立游戏状态基线，切换前先读一次硬件建立基线，
+            // 确保主窗口关闭后通过托盘/快捷键切模式也能完整触发准星自动恢复或隐藏。
+            let crosshair_enabled = crate::config::load_settings().crosshair_game_mode_only;
+            if crosshair_enabled && !crosshair.has_baseline(gen) {
+                if let Ok(before) = g::query_game_parameters(dev) {
+                    crosshair.commit(gen, &before);
+                }
+            }
             dev.transaction(|| p::set_picture_mode(dev, *mode))
                 .map_err(fail)?;
             // 切换画面模式后固件会联动重置背光、控光、色温、对比度等寄存器，等待短时间稳定再触发 UI 全量回读
@@ -1195,6 +1278,23 @@ fn execute(
                 generation: gen,
                 revision: *revision,
             });
+            // 无论准星联动是否开启，SetPictureMode 在提交时均已递增 GAME_REVISION，
+            // 此处无条件同步最新游戏参数并携带 read_revision，确保游戏页不会因过滤旧回读而停留在陈旧/刷新态。
+            match g::query_game_parameters(dev) {
+                Ok(mut game_params) => {
+                    reconcile_crosshair_linkage(dev, crosshair, &mut game_params, gen, bus);
+                    let _ = tx.send(AppEvent::GameParametersUpdated {
+                        params: game_params,
+                        generation: gen,
+                        revision: read_revision,
+                    });
+                }
+                Err(error) => {
+                    crate::logger::log_adb(&format!(
+                        "切换画面模式后同步游戏参数失败（不影响画面切换本身）：{error}"
+                    ));
+                }
+            }
         }
         SetPictureSlider {
             param,
@@ -1439,38 +1539,55 @@ fn execute(
             }
         }
         _ => {
+            let mut expected_freesync_restore: Option<i32> = None;
             dev.transaction(|| -> Result<(), crate::adb::AdbError> {
                 match command {
                     FetchGameParameters { .. } => {}
-                    SetGameFreeSync {
-                        enabled,
-                        restore_mode,
-                        ..
-                    } => {
+                    SetGameFreeSync { enabled, .. } => {
                         let cfg = crate::config::load_settings();
-                        let mut restore = *restore_mode;
-                        if cfg.freesync_mode_memory_enabled && !g::is_freesync_memory_suspended() {
+                        // 将 FreeSync 模式记忆需求与准星首次基线需求独立判断，满足任一条件即执行一次共享回读
+                        let need_freesync_memory =
+                            cfg.freesync_mode_memory_enabled && !g::is_freesync_memory_suspended();
+                        let need_crosshair_baseline =
+                            cfg.crosshair_game_mode_only && !crosshair.has_baseline(gen);
+                        let mut restore = None;
+                        if need_freesync_memory || need_crosshair_baseline {
                             let current = g::query_game_parameters(dev)?;
-                            if *enabled && current.freesync == Some(false) {
-                                let mode = current.picture_mode.ok_or_else(|| {
-                                    crate::adb::AdbError::CommandFailed(
-                                        "无法读取原画面模式，未切换 FreeSync".into(),
-                                    )
-                                })?;
-                                if !g::is_game_picture_mode(mode) {
-                                    let updated = crate::config::update_settings(|cfg| {
-                                        cfg.freesync_previous_mode = Some(mode)
-                                    })
-                                    .map_err(|e| {
-                                        crate::adb::AdbError::CommandFailed(e.to_string())
-                                    })?;
-                                    let _ = tx.send(AppEvent::ConfigUpdated((*updated).clone()));
+                            if need_crosshair_baseline {
+                                crosshair.commit(gen, &current);
+                            }
+                            if need_freesync_memory {
+                                match g::resolve_freesync_memory_action(
+                                    *enabled,
+                                    &current,
+                                    cfg.freesync_previous_mode,
+                                ) {
+                                    Ok(g::FreesyncMemoryAction::Record(next_prev)) => {
+                                        if cfg.freesync_previous_mode != next_prev {
+                                            let updated = crate::config::update_settings(|cfg| {
+                                                cfg.freesync_previous_mode = next_prev;
+                                            })
+                                            .map_err(|e| {
+                                                crate::adb::AdbError::CommandFailed(e.to_string())
+                                            })?;
+                                            let _ = tx
+                                                .send(AppEvent::ConfigUpdated((*updated).clone()));
+                                        }
+                                    }
+                                    Ok(g::FreesyncMemoryAction::Restore(target)) => {
+                                        restore = target;
+                                    }
+                                    Ok(g::FreesyncMemoryAction::Keep) => {}
+                                    Err(msg) => {
+                                        return Err(crate::adb::AdbError::CommandFailed(msg));
+                                    }
                                 }
-                            } else if !*enabled && current.freesync == Some(true) {
-                                restore = cfg.freesync_previous_mode;
                             }
                         }
                         g::set_freesync(dev, *enabled, restore)?;
+                        if !*enabled {
+                            expected_freesync_restore = restore;
+                        }
                     }
                     SetGame320Hz { enabled, .. } => g::set_320hz(dev, *enabled)?,
                     SetGameFrontSight {
@@ -1496,6 +1613,13 @@ fn execute(
                         sniper_night_vision,
                         ..
                     } => {
+                        if crate::config::load_settings().crosshair_game_mode_only
+                            && !crosshair.has_baseline(gen)
+                        {
+                            if let Ok(before) = g::query_game_parameters(dev) {
+                                crosshair.commit(gen, &before);
+                            }
+                        }
                         let plan = g::SwitchGameApplyPlan {
                             switch_to_game: *switch_to_game,
                             front_sight: *front_sight,
@@ -1514,7 +1638,34 @@ fn execute(
                 Ok(())
             })
             .map_err(fail)?;
-            let params = g::query_game_parameters(dev).map_err(fail)?;
+            if expected_freesync_restore.is_some() {
+                // 等待固件完成模式切换后再回读真实寄存器，避免提前宣告成功
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            let mut params = g::query_game_parameters(dev).map_err(fail)?;
+            if let Some(target_mode) = expected_freesync_restore {
+                if g::is_freesync_restore_verified(&params, target_mode) {
+                    // 消费并清空本次恢复记录，避免后续从游戏模式再次开关 FreeSync 时复用历史模式
+                    if let Ok(updated) = crate::config::update_settings(|cfg| {
+                        cfg.freesync_previous_mode = None;
+                    }) {
+                        let _ = tx.send(AppEvent::ConfigUpdated((*updated).clone()));
+                    }
+                    let actual_mode = params.picture_mode.unwrap_or(target_mode);
+                    let scene_name = crate::device::picture::get_picture_scene_name(actual_mode);
+                    let _ = tx.send(AppEvent::AutoSwitchNotice {
+                        title: "FreeSync 已关闭".into(),
+                        detail: format!("画面模式已自动切回 {scene_name} ({actual_mode})"),
+                        target_device_name: crate::device::hdr::resolve_configured_device_name(),
+                        generation: gen,
+                    });
+                }
+                let _ = bus
+                    .cmd_sender
+                    .send(FetchPictureParameters { generation: gen });
+            }
+            // 统一在后台驱动准星游戏模式自动联动（主窗口关闭后也完整工作）
+            reconcile_crosshair_linkage(dev, crosshair, &mut params, gen, bus);
             let _ = tx.send(AppEvent::GameParametersUpdated {
                 params,
                 generation: gen,
@@ -1722,9 +1873,10 @@ mod tests {
         crate::adb::unblock_adb_spawns();
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         let bus = MessageBus::remote(tx);
+        let mut crosshair = crate::device::game::CrosshairAutoTracker::new();
         let result = execute(&AdbDevice::new("192.0.2.1"), &AppCommand::TrayValueCommit {
             param: crate::hotkey::AdjustParam::Backlight, value: 1, generation: 1, request_id: 10,
-        }, &bus, 7);
+        }, &bus, 7, &mut crosshair);
         assert_eq!(result, Ok(()));
         assert!(matches!(bus.try_recv_event(), Some(AppEvent::BacklightUpdated {
             value: Some(1), generation: 1, revision: 7,
@@ -1944,5 +2096,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn set_picture_mode_interleaved_with_freesync_preserves_monotonic_game_revision() {
+        let adb_inbox = Arc::new(Inbox::default());
+        let sender = CommandSender {
+            remote: None,
+            adb: adb_inbox.clone(),
+            ddc: Arc::new(Inbox::default()),
+            scan: Arc::new(Inbox::default()),
+            active_connect_cancel: Arc::new(Mutex::new(None)),
+            active_scan_cancel: Arc::new(Mutex::new(None)),
+            active_generation: Arc::new(SessionGeneration::new(1)),
+            current_scan_generation: Arc::new(AtomicU64::new(0)),
+            connect_cancel_token: Arc::new(AtomicBool::new(false)),
+            scan_cancel_token: Arc::new(AtomicBool::new(false)),
+            light_revision: Arc::new(AtomicU64::new(0)),
+            stopped: Arc::new(AtomicBool::new(false)),
+        };
+
+        sender
+            .send(AppCommand::SetPictureMode {
+                mode: 10,
+                generation: 1,
+                revision: 1,
+            })
+            .unwrap();
+        sender
+            .send(AppCommand::SetGameFreeSync {
+                enabled: true,
+                restore_mode: None,
+                generation: 1,
+            })
+            .unwrap();
+
+        let first = adb_inbox.receive().unwrap();
+        let second = adb_inbox.receive().unwrap();
+        assert!(matches!(first.command, AppCommand::SetPictureMode { .. }));
+        assert!(matches!(second.command, AppCommand::SetGameFreeSync { .. }));
+        assert!(
+            first.revision < second.revision,
+            "较早提交的 SetPictureMode revision ({}) 必须严格小于后提交的 FreeSync revision ({})",
+            first.revision,
+            second.revision
+        );
+        assert_eq!(second.revision, GAME_REVISION.load(Ordering::Acquire));
+
+        // 交错提交 FetchGameParameters 后再提交 SetPictureMode：
+        // 即使关闭准星联动，SetPictureMode 仍递增 GAME_REVISION 并携带最新 revision，
+        // 执行层无条件回读游戏参数并使用该 revision 发布 GameParametersUpdated。
+        sender
+            .send(AppCommand::FetchGameParameters { generation: 1 })
+            .unwrap();
+        sender
+            .send(AppCommand::SetPictureMode {
+                mode: 14,
+                generation: 1,
+                revision: 2,
+            })
+            .unwrap();
+        let fetch_env = adb_inbox.receive().unwrap();
+        let mode_env = adb_inbox.receive().unwrap();
+        assert!(fetch_env.revision < mode_env.revision);
+        assert_eq!(mode_env.revision, GAME_REVISION.load(Ordering::Acquire));
     }
 }

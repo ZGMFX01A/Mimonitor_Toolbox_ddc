@@ -897,6 +897,28 @@ pub(crate) fn run_background(
                 AppEvent::HotkeyOsd { message: None } => {
                     pending.retain(|a| !matches!(a.action, UiAction::Osd(_)))
                 }
+                AppEvent::AdbStateChanged { generation, .. } => {
+                    // 切换设备或断连时立即丢弃旧设备在 OSD 队列中的待播提示
+                    crate::ui::auto_osd::clear_for_generation(*generation);
+                }
+                AppEvent::AutoSwitchNotice {
+                    title,
+                    detail,
+                    target_device_name,
+                    generation,
+                } => {
+                    // 校验设备代次，过滤切换设备期间残留的旧通知；由常驻进程直接弹出原生半透明提示，不拉起 GPUI 子进程
+                    let current_gen = bus.active_generation.load(Ordering::Acquire);
+                    if *generation == 0 || *generation == current_gen {
+                        crate::ui::auto_osd::show(
+                            title.clone(),
+                            detail.clone(),
+                            target_device_name.clone(),
+                            *generation,
+                        );
+                    }
+                    continue;
+                }
                 AppEvent::ConfigUpdated(_) => {
                     event = AppEvent::ConfigUpdated((*crate::config::load_settings()).clone())
                 }
@@ -995,6 +1017,7 @@ pub(crate) fn run_background(
     if let Some(child) = &mut ui {
         child.stop(&bus);
     }
+    crate::ui::auto_osd::shutdown();
     bus.shutdown();
     tray.shutdown();
 }

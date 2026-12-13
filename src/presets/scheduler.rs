@@ -143,6 +143,15 @@ impl<'a> PresetDeviceExecutor for AdbPresetExecutor<'a> {
     }
 }
 
+/// 调度器单次轮询中真实写入硬件成功的状态跃迁（用于准确触发自动切换提示）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SchedulerTransition {
+    /// 自动任务已成功将目标预设写入硬件
+    Activated { task_id: String },
+    /// 自动任务已成功将基线快照还原写入硬件
+    Restored,
+}
+
 /// 自动定时任务运行时状态机调度器
 #[derive(Debug, Default)]
 pub struct AutoTaskScheduler {
@@ -326,7 +335,7 @@ impl AutoTaskScheduler {
         }
     }
 
-    /// 基于显式硬件执行接口执行轮询调度 (核心纯状态规划逻辑)
+    /// 基于显式硬件执行接口执行轮询调度 (核心纯状态规划逻辑)，返回真实硬件写入成功的跃迁列表
     pub fn poll_and_check_with_executor(
         &mut self,
         now_minutes: u32,
@@ -335,7 +344,8 @@ impl AutoTaskScheduler {
         preset_snapshot: Option<&HashMap<String, serde_json::Value>>,
         is_device_connected: bool,
         executor: &dyn PresetDeviceExecutor,
-    ) {
+    ) -> Vec<SchedulerTransition> {
+        let mut transitions = Vec::new();
         self.current_tick = self.current_tick.wrapping_add(1);
 
         let current_identity = executor.device_identity();
@@ -398,6 +408,7 @@ impl AutoTaskScheduler {
                             if let Some(t) = tasks.iter_mut().find(|t| t.id == record.task_id) {
                                 t.snapshot = None;
                             }
+                            transitions.push(SchedulerTransition::Restored);
                         } else {
                             crate::logger::log_preset(&format!(
                                 "补执行暂挂任务 [{}] 失败: {}，保留暂挂快照",
@@ -416,7 +427,7 @@ impl AutoTaskScheduler {
 
         // Unresolved recovery must never be replaced by a new task's baseline.
         if self.pending_restore_record.is_some() || !self.orphaned_restores.is_empty() {
-            return;
+            return transitions;
         }
         let active_match =
             find_active_task(tasks, now_minutes).map(|t| (t.id.clone(), t.preset_id.clone()));
@@ -475,6 +486,7 @@ impl AutoTaskScheduler {
                         self.pending_restore = None;
                         self.pending_restore_record = None;
                         self.reset_failure(&backoff_key);
+                        transitions.push(SchedulerTransition::Restored);
                     } else {
                         // 设备未连接或执行失败：保留挂起快照，绝不可丢失硬件恢复数据！
                         crate::logger::log_preset(&format!(
@@ -500,17 +512,17 @@ impl AutoTaskScheduler {
                 }
             }
             self.waiting_task_id = None;
-            return;
+            return transitions;
         }
 
         let (new_task_id, target_preset_id) = active_match.unwrap();
         if self.blocked_task_ids.contains(&new_task_id) {
-            return;
+            return transitions;
         }
 
         // 2. 状态未变，无需重复处理
         if self.active_task_id.as_deref() == Some(&new_task_id) {
-            return;
+            return transitions;
         }
 
         // 3. 设备未连接时进入待命状态，不放弃任务，等连上后再看是否仍在时段内
@@ -522,7 +534,7 @@ impl AutoTaskScheduler {
                     new_task_id
                 ));
             }
-            return;
+            return transitions;
         }
 
         self.waiting_task_id = None;
@@ -536,7 +548,7 @@ impl AutoTaskScheduler {
                         "自动任务 [{}] 要求改用「无预设」，但无可用基线快照，跳过本次执行",
                         new_task_id
                     ));
-                    return;
+                    return transitions;
                 }
             }
         } else {
@@ -547,7 +559,7 @@ impl AutoTaskScheduler {
                         "自动任务 [{}] 引用的预设 [{}] 不存在，跳过执行，不记录虚假快照",
                         new_task_id, target_preset_id
                     ));
-                    return;
+                    return transitions;
                 }
             }
         };
@@ -555,7 +567,7 @@ impl AutoTaskScheduler {
         // 检查激活退避
         let activate_key = format!("activate_{}", new_task_id);
         if self.is_in_backoff(&activate_key) {
-            return;
+            return transitions;
         }
 
         // 5. 处理 A -> B 任务衔接：
@@ -587,7 +599,7 @@ impl AutoTaskScheduler {
                     confirmed_device: None,
                     reason: "设备身份变化，保留原设备基线并停止任务链".into(),
                 });
-                return;
+                return transitions;
             }
             init
         } else {
@@ -608,7 +620,7 @@ impl AutoTaskScheduler {
                         new_task_id, e
                     ));
                     self.record_failure(&activate_key);
-                    return;
+                    return transitions;
                 }
             }
         };
@@ -640,7 +652,7 @@ impl AutoTaskScheduler {
                 self.session = prev_session;
             }
             self.record_failure(&activate_key);
-            return;
+            return transitions;
         }
         let apply_result = executor.apply_preset(&target_values);
 
@@ -655,7 +667,7 @@ impl AutoTaskScheduler {
             if !self.blocked_task_ids.contains(&new_task_id) {
                 self.blocked_task_ids.push(new_task_id.clone());
             }
-            return;
+            return transitions;
         }
 
         self.reset_failure(&activate_key);
@@ -676,7 +688,11 @@ impl AutoTaskScheduler {
             }
         }
 
-        self.active_task_id = Some(new_task_id);
+        self.active_task_id = Some(new_task_id.clone());
+        transitions.push(SchedulerTransition::Activated {
+            task_id: new_task_id,
+        });
+        transitions
     }
 
     /// 轮询并驱动定时任务的状态迁移与基线还原 (向前兼容原 API)
@@ -1620,5 +1636,45 @@ pub mod tests {
         // 离开 08:00-10:00 时段后，阻断标记自动解除，避免次日永久失效
         state.poll_and_check_with_executor(11 * 60, &mut tasks, &presets, None, true, &device);
         assert!(state.blocked_task_ids.is_empty());
+    }
+
+    #[test]
+    fn scheduler_transitions_only_emit_on_real_hardware_writes() {
+        let mut state = AutoTaskScheduler::new();
+        let mut tasks = vec![AutoTaskItem {
+            id: "t1".into(),
+            start: "08:00".into(),
+            end: "10:00".into(),
+            preset_id: "p".into(),
+            snapshot: None,
+        }];
+        let presets = HashMap::from([(
+            "p".into(),
+            HashMap::from([("picture_mode".into(), serde_json::json!(10))]),
+        )]);
+        let device = MockPresetExecutor::new(true);
+
+        // 1. 激活成功 -> 返回 Activated
+        let t_act =
+            state.poll_and_check_with_executor(9 * 60, &mut tasks, &presets, None, true, &device);
+        assert_eq!(
+            t_act,
+            vec![SchedulerTransition::Activated {
+                task_id: "t1".into()
+            }]
+        );
+
+        // 2. 时段结束且硬件还原成功 -> 返回 Restored
+        let t_res =
+            state.poll_and_check_with_executor(11 * 60, &mut tasks, &presets, None, true, &device);
+        assert_eq!(t_res, vec![SchedulerTransition::Restored]);
+
+        // 3. 若活动任务存在但快照意外缺失，结束时未写入硬件，绝不得误报 Restored
+        state.active_task_id = Some("t1".into());
+        state.initial_baseline = None;
+        tasks[0].snapshot = None;
+        let t_empty =
+            state.poll_and_check_with_executor(11 * 60, &mut tasks, &presets, None, true, &device);
+        assert!(t_empty.is_empty());
     }
 }

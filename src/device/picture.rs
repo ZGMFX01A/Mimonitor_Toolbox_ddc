@@ -122,6 +122,26 @@ pub fn is_game_picture_mode(mode: i32) -> bool {
     matches!(mode, 10 | 64..=68 | 16 | 25..=29 | 13)
 }
 
+/// 将精密控光档位数值（0..=3）转换为中文名称（与显示器 OSD 及界面按钮一致）
+pub fn local_dimming_level_name(level: i32) -> &'static str {
+    match level {
+        0 => "关",
+        1 => "低",
+        2 => "中",
+        3 => "高",
+        _ => "未知",
+    }
+}
+
+/// 格式化精密控光记忆档位（例如 `关 (0)`、`高 (3)`；未记录时返回 `未记录`）
+pub fn format_local_dimming_level(level: Option<i32>) -> String {
+    match level {
+        Some(v) if (0..=3).contains(&v) => format!("{} ({v})", local_dimming_level_name(v)),
+        Some(v) => format!("未知 ({v})"),
+        None => "未记录".to_string(),
+    }
+}
+
 /// 判断 MTK 底层模式编号是否属于 HDR / Dolby Vision / HLG 画面模式
 pub fn is_hdr_picture_mode(mode: i32) -> bool {
     matches!(
@@ -186,14 +206,31 @@ pub fn get_picture_scene_name(mode: i32) -> &'static str {
     }
 }
 
+/// 综合三类来源解析当前是否处于 HDR 信号上下文（严格优先级：有效 JNI 硬件模式 > Windows DXGI > 有效 Settings 缓存）
+pub fn resolve_hdr_active(
+    jni_mode: Option<i32>,
+    cached_mode: Option<i32>,
+    dxgi_hdr: Option<bool>,
+) -> Option<bool> {
+    jni_mode
+        .filter(|&m| m >= 0)
+        .map(is_hdr_picture_mode)
+        .or(dxgi_hdr)
+        .or_else(|| cached_mode.filter(|&m| m >= 0).map(is_hdr_picture_mode))
+}
+
 /// 画面参数完整状态集合（全部以 Option 区分真实已读与未知值，杜绝伪造 50/0/14）
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PictureParametersState {
     pub mode: Option<i32>,
+    /// 标记 `mode` 是否来自本次实时 MTK JNI 硬件寄存器（false 表示仅来自 Settings 缓存或未知）
+    #[serde(default)]
+    pub mode_from_jni: bool,
     /// 子预设场景编号（MTK `g_video__preset_picture_mode`）
     #[serde(default)]
     pub preset_scenario: Option<i32>,
-    /// 当前是否处于 HDR 信号或 HDR 画面模式（优先取 MTK `g_video__vid_hdr`）
+    /// 当前是否处于 HDR 信号上下文（优先级：JNI 硬件模式 > Windows DXGI > Settings 缓存）
+    /// 注意：MTK 的 `g_video__vid_hdr` / `picture_list_hdr` 是“HDR 功能总开关”而非当前输入信号标记，不能用于此字段。
     #[serde(default)]
     pub hdr_active: Option<bool>,
     /// 底层硬件游戏模式状态（优先取 MTK `g_video__vid_game_mode`）
@@ -221,23 +258,47 @@ pub struct PictureParametersState {
 }
 
 impl PictureParametersState {
-    /// 判断当前是否处于 HDR 上下文（综合 `g_video__vid_hdr` 信号标记与当前画面模式编号）
+    /// 判断当前是否处于 HDR 信号上下文：
+    /// 1. 若 `mode` 来自本次实时 JNI 硬件寄存器，以 `is_hdr_picture_mode(mode)` 为唯一真源；
+    /// 2. 否则优先采用 `hdr_active`（已在读取阶段按 DXGI > Settings 缓存完成解析）；
+    /// 3. 最后兜底兼容仅填充 `mode` 的旧调用/测试构造。
     pub fn is_hdr_context(&self) -> bool {
-        self.hdr_active == Some(true) || self.mode.is_some_and(is_hdr_picture_mode)
+        if self.mode_from_jni {
+            if let Some(mode) = self.mode.filter(|&m| m >= 0) {
+                return is_hdr_picture_mode(mode);
+            }
+        }
+        if let Some(hdr) = self.hdr_active {
+            return hdr;
+        }
+        self.mode
+            .filter(|&m| m >= 0)
+            .is_some_and(is_hdr_picture_mode)
     }
 
-    /// 解析用于界面展示的最终有效场景编号（若子预设提供了更具体的专业/游戏子场景则优先展示）
+    /// 解析用于界面展示的最终有效场景编号：
+    /// - 若 `mode` 仅来自 Settings 缓存且与更可靠的 `hdr_active`（如 DXGI 状态）冲突，返回 None 避免把过期缓存当真实现场展示；
+    /// - 若子预设提供了更具体的专业/游戏子场景且与主模式同属 SDR/HDR，则优先展示子预设。
     pub fn effective_display_mode(&self) -> Option<i32> {
-        match (self.mode, self.preset_scenario) {
-            (Some(mode), Some(preset))
+        let mode = self.mode.filter(|&m| m >= 0)?;
+        if !self.mode_from_jni {
+            if let Some(hdr) = self.hdr_active {
+                if is_hdr_picture_mode(mode) != hdr {
+                    return None;
+                }
+            }
+        }
+        match self.preset_scenario {
+            Some(preset)
                 if preset != mode
                     && matches!(preset, 25..=34 | 64..=73)
+                    && is_hdr_picture_mode(mode) == is_hdr_picture_mode(preset)
                     && ((is_game_picture_mode(mode) && is_game_picture_mode(preset))
                         || (is_standard_picture_mode(mode) && is_standard_picture_mode(preset))) =>
             {
                 Some(preset)
             }
-            (mode, _) => mode,
+            _ => Some(mode),
         }
     }
 }
@@ -551,10 +612,10 @@ pub fn reset_current_mode(adb: &AdbDevice) -> Result<(), AdbError> {
 }
 
 /// 画面参数批量 JNI 读取的底层硬件寄存器键列表（已在实机验证一次 batchGet 约 40~60ms）
+/// 说明：刻意不读 `g_video__vid_hdr`，该键是固件 HDR 功能允许开关（常开为 1），并非当前输入信号状态。
 pub const PICTURE_ALL_JNI_KEYS: &[&str] = &[
     "g_video__picture_mode",
     "g_video__preset_picture_mode",
-    "g_video__vid_hdr",
     "g_video__vid_game_mode",
     "g_disp__disp_back_light",
     "g_video__brightness",
@@ -587,13 +648,14 @@ fn is_hard_adb_error(err: &AdbError) -> bool {
 /// 批量获取画面页完整参数状态（在单一 ADB 事务内批量执行 Settings 读取和全量 MTK JNI 读取，再以 JNI 硬件真源覆盖 Settings）
 pub fn fetch_picture_parameters(adb: &AdbDevice) -> Result<PictureParametersState, AdbError> {
     let mut state = PictureParametersState::default();
+    let mut cached_mode: Option<i32> = None;
+    let mut jni_mode: Option<i32> = None;
 
     adb.transaction(|| -> Result<(), AdbError> {
         // 1. 批量读取 global settings 作为兜底基线
         let settings_keys = [
             "picture_mode",
             "picture_preset_scenario",
-            "picture_list_hdr",
             "tv_picture_video_game_mode",
             "picture_backlight",
             "xiaomi_picture_backlight",
@@ -633,14 +695,14 @@ pub fn fetch_picture_parameters(adb: &AdbDevice) -> Result<PictureParametersStat
                             continue;
                         }
                         match k {
-                            "picture_mode" => state.mode = v.parse::<i32>().ok(),
-                            "picture_preset_scenario" => {
-                                state.preset_scenario = v.parse::<i32>().ok();
-                            }
-                            "picture_list_hdr" => {
-                                if let Ok(num) = v.parse::<i32>() {
-                                    state.hdr_active = Some(num == 1);
+                            "picture_mode" => {
+                                if let Some(parsed) = v.parse::<i32>().ok().filter(|&m| m >= 0) {
+                                    cached_mode = Some(parsed);
+                                    state.mode = Some(parsed);
                                 }
+                            }
+                            "picture_preset_scenario" => {
+                                state.preset_scenario = v.parse::<i32>().ok().filter(|&m| m >= 0);
                             }
                             "tv_picture_video_game_mode" => {
                                 if let Ok(num) = v.parse::<i32>() {
@@ -719,7 +781,9 @@ pub fn fetch_picture_parameters(adb: &AdbDevice) -> Result<PictureParametersStat
                 // 画面模式与子预设
                 if let Some(&mode) = jni_vals.get("g_video__picture_mode") {
                     if mode >= 0 {
+                        jni_mode = Some(mode);
                         state.mode = Some(mode);
+                        state.mode_from_jni = true;
                     }
                 }
                 if let Some(&preset) = jni_vals.get("g_video__preset_picture_mode") {
@@ -727,12 +791,7 @@ pub fn fetch_picture_parameters(adb: &AdbDevice) -> Result<PictureParametersStat
                         state.preset_scenario = Some(preset);
                     }
                 }
-                // HDR 与硬件游戏模式标记
-                if let Some(&hdr) = jni_vals.get("g_video__vid_hdr") {
-                    if hdr == 0 || hdr == 1 {
-                        state.hdr_active = Some(hdr == 1);
-                    }
-                }
+                // 硬件游戏模式标记
                 if let Some(&gm) = jni_vals.get("g_video__vid_game_mode") {
                     if gm == 0 || gm == 1 {
                         state.game_mode_active = Some(gm == 1);
@@ -848,6 +907,15 @@ pub fn fetch_picture_parameters(adb: &AdbDevice) -> Result<PictureParametersStat
 
         Ok(())
     })?;
+
+    // 按“JNI 硬件模式 > Windows DXGI 目标屏状态 > Settings 缓存”严格推导 HDR 上下文，
+    // 避免 Settings 旧缓存（如残留 16 或 -1）在 JNI 模式读取失败时阻断 DXGI 回退。
+    let dxgi_hdr = if jni_mode.is_none() {
+        crate::device::hdr::query_configured_hdr()
+    } else {
+        None
+    };
+    state.hdr_active = resolve_hdr_active(jni_mode, cached_mode, dxgi_hdr);
 
     Ok(state)
 }
@@ -986,5 +1054,85 @@ mod tests {
         assert!(!is_hdr_tone_mapping_picture_mode(10)); // 游戏 SDR
         assert!(!is_hdr_tone_mapping_picture_mode(9)); // 电影 SDR
         assert!(!is_hdr_tone_mapping_picture_mode(64)); // SDR 游戏 FPS
+    }
+
+    #[test]
+    fn test_is_hdr_context_prefers_real_picture_mode_over_stale_flag() {
+        // 1. 实机 JNI 模式 10（SDR 游戏）下即使存在旧标志 hdr_active=Some(true)，也必须判定为 SDR
+        let sdr_game = PictureParametersState {
+            mode: Some(10),
+            mode_from_jni: true,
+            hdr_active: Some(true),
+            ..Default::default()
+        };
+        assert!(!sdr_game.is_hdr_context());
+
+        // 2. 实机 JNI 模式 16（HDR 游戏）判定为 HDR
+        let hdr_game = PictureParametersState {
+            mode: Some(16),
+            mode_from_jni: true,
+            hdr_active: Some(false),
+            ..Default::default()
+        };
+        assert!(hdr_game.is_hdr_context());
+
+        // 3. Settings 残留 16、JNI 模式缺失但 Windows DXGI 明确为 SDR 时，不得误判为 HDR，也不得把 16 展示为当前真实场景
+        let stale_cache_with_dxgi_sdr = PictureParametersState {
+            mode: Some(16),
+            mode_from_jni: false,
+            hdr_active: resolve_hdr_active(None, Some(16), Some(false)),
+            ..Default::default()
+        };
+        assert_eq!(stale_cache_with_dxgi_sdr.hdr_active, Some(false));
+        assert!(!stale_cache_with_dxgi_sdr.is_hdr_context());
+        assert_eq!(stale_cache_with_dxgi_sdr.effective_display_mode(), None);
+
+        // 4. Settings 为无效值 -1、DXGI 为 HDR 时，正确回退为 HDR
+        assert_eq!(resolve_hdr_active(None, Some(-1), Some(true)), Some(true));
+        // 5. JNI 模式有效时优先于 DXGI 与缓存
+        assert_eq!(resolve_hdr_active(Some(10), Some(16), Some(true)), Some(false));
+        assert_eq!(resolve_hdr_active(Some(16), Some(10), Some(false)), Some(true));
+        // 6. 均未知时返回 None / false
+        assert_eq!(resolve_hdr_active(None, None, None), None);
+        assert!(!PictureParametersState::default().is_hdr_context());
+    }
+
+    #[test]
+    fn test_effective_display_mode_rejects_cross_hdr_sdr_preset_mismatch() {
+        // SDR 游戏 10 下残留 HDR 游戏 FPS 子预设 25，不得跨 SDR/HDR 覆盖展示名
+        let mismatched = PictureParametersState {
+            mode: Some(10),
+            mode_from_jni: true,
+            preset_scenario: Some(25),
+            ..Default::default()
+        };
+        assert_eq!(mismatched.effective_display_mode(), Some(10));
+
+        // 同属 SDR 的子预设 64（SDR 游戏 FPS）可正常展示
+        let sdr_sub = PictureParametersState {
+            mode: Some(10),
+            mode_from_jni: true,
+            preset_scenario: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(sdr_sub.effective_display_mode(), Some(64));
+
+        // 同属 HDR 的子预设 25（HDR 游戏 FPS）可正常展示
+        let hdr_sub = PictureParametersState {
+            mode: Some(16),
+            mode_from_jni: true,
+            preset_scenario: Some(25),
+            ..Default::default()
+        };
+        assert_eq!(hdr_sub.effective_display_mode(), Some(25));
+    }
+
+    #[test]
+    fn test_format_local_dimming_level() {
+        assert_eq!(format_local_dimming_level(Some(0)), "关 (0)");
+        assert_eq!(format_local_dimming_level(Some(1)), "低 (1)");
+        assert_eq!(format_local_dimming_level(Some(2)), "中 (2)");
+        assert_eq!(format_local_dimming_level(Some(3)), "高 (3)");
+        assert_eq!(format_local_dimming_level(None), "未记录");
     }
 }

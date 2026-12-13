@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::config::AppConfig;
 use crate::device::game::*;
-use crate::device::picture::{get_picture_scene_name, is_game_picture_mode};
+use crate::device::picture::get_picture_scene_name;
 use crate::message::{AppCommand, MessageBus};
 use crate::ui::components::{action_button, badge, card_container};
 use crate::ui::theme::ThemeColors;
@@ -64,43 +64,8 @@ impl GamePage {
         }
     }
 
-    /// 后台回读最新游戏参数后更新 UI 状态
+    /// 后台回读最新游戏参数后更新 UI 状态（准星游戏联动已迁入常驻后台统一执行，页面仅负责展示）
     pub fn update_params(&mut self, new_params: GameParameters, cx: &mut Context<Self>) {
-        let previous_game = self.params.game_mode_active();
-        let current_game = new_params.game_mode_active();
-
-        // 准星游戏模式仅在游戏模式联动逻辑 (crosshair_game_mode_only)
-        if self.config.crosshair_game_mode_only {
-            if previous_game == Some(false) && current_game == Some(true) {
-                // 回到游戏模式：若当前准星为 0 且存在记忆，自动恢复
-                if new_params.front_sight_index == Some(0) {
-                    if let Some(mem_sight) = self.config.crosshair_memory {
-                        if mem_sight > 0 && mem_sight <= 5 {
-                            let gen = self.bus.active_generation.load(Ordering::Relaxed);
-                            let _ = self.bus.cmd_sender.send(AppCommand::SetGameFrontSight {
-                                index: mem_sight as u32,
-                                is_game_mode: true,
-                                generation: gen,
-                            });
-                        }
-                    }
-                }
-            } else if previous_game == Some(true) && current_game == Some(false) {
-                // 离开游戏模式：若当前准星非 0，自动记录并隐藏
-                let cur_sight = new_params.front_sight_index.unwrap_or(0);
-                if cur_sight != 0 {
-                    self.config.crosshair_memory = Some(cur_sight as i32);
-                    self.save_current_config();
-                    let gen = self.bus.active_generation.load(Ordering::Relaxed);
-                    let _ = self.bus.cmd_sender.send(AppCommand::SetGameFrontSight {
-                        index: 0,
-                        is_game_mode: false,
-                        generation: gen,
-                    });
-                }
-            }
-        }
-
         self.params = new_params;
         self.is_refreshing = false;
         self.error = None;
@@ -132,7 +97,6 @@ impl GamePage {
                 current.crosshair_game_mode_only = cfg.crosshair_game_mode_only;
                 current.crosshair_memory = cfg.crosshair_memory;
                 current.freesync_mode_memory_enabled = cfg.freesync_mode_memory_enabled;
-                current.freesync_previous_mode = cfg.freesync_previous_mode;
             }) {
                 let _ = bus
                     .event_sender
@@ -489,34 +453,15 @@ impl GamePage {
         cx.notify();
     }
 
-    /// 用户选择 FreeSync Premium Pro
+    /// 用户选择 FreeSync Premium Pro（模式记忆的记录、清空与恢复均由常驻后台依据实时 JNI 权威处理）
     pub fn select_freesync(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if !self.connected {
             return;
         }
-        let mut restore_mode = None;
-
-        if self.config.freesync_mode_memory_enabled && !is_freesync_memory_suspended() {
-            if enabled {
-                // 从关到开时记录原模式（如果当前不是游戏模式）
-                if self.params.freesync != Some(true) {
-                    if let Some(cur_mode) = self.params.picture_mode {
-                        if !is_game_picture_mode(cur_mode) {
-                            self.config.freesync_previous_mode = Some(cur_mode);
-                            self.save_current_config();
-                        }
-                    }
-                }
-            } else if self.params.freesync == Some(true) {
-                // 关闭 FreeSync：获取之前记录的模式作为 restore_mode
-                restore_mode = self.config.freesync_previous_mode;
-            }
-        }
-
         let gen = self.bus.active_generation.load(Ordering::Relaxed);
         let _ = self.bus.cmd_sender.send(AppCommand::SetGameFreeSync {
             enabled,
-            restore_mode,
+            restore_mode: None,
             generation: gen,
         });
         cx.notify();

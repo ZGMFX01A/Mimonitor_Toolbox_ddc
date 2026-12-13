@@ -1873,6 +1873,7 @@ fn run_ui_application(
                                 crate::config::CloseBehavior::Exit => {
                                     *handle_close.lock() = None;
                                     lifecycle::request_exit();
+                                    crate::ui::auto_osd::shutdown();
                                     bus_for_exit.shutdown();
                                     tray_for_exit.shutdown();
                                     cx.quit();
@@ -2241,6 +2242,32 @@ fn run_ui_application(
                             let _ = async_cx.update(|cx| update_osd_window(cx, &bus_pump, &osd_handle, message));
                             continue;
                         }
+                        if let AppEvent::AutoSwitchNotice {
+                            title,
+                            detail,
+                            target_device_name,
+                            generation,
+                        } = &evt
+                        {
+                            // 分离模式下由常驻进程截获展示；单进程直连模式下校验代次后在此兜底展示
+                            let current_gen = bus_pump.active_generation.load(Ordering::Acquire);
+                            if lifecycle::ui_client().is_none()
+                                && (*generation == 0 || *generation == current_gen)
+                            {
+                                crate::ui::auto_osd::show(
+                                    title.clone(),
+                                    detail.clone(),
+                                    target_device_name.clone(),
+                                    *generation,
+                                );
+                            }
+                            continue;
+                        }
+                        if let AppEvent::AdbStateChanged { generation, .. } = &evt {
+                            if lifecycle::ui_client().is_none() {
+                                crate::ui::auto_osd::clear_for_generation(*generation);
+                            }
+                        }
                         if matches!(evt, AppEvent::AdbStateChanged { .. }) {
                             let _ = async_cx.update(|cx| {
                                 let view = app_state_pump.read(cx).preset_view.clone();
@@ -2589,7 +2616,8 @@ fn run_ui_application(
                                     st.show_toast(message, is_error, cx);
                                     cx.notify();
                                 }
-                                AppEvent::HotkeyOsd { .. } => {}
+                                AppEvent::HotkeyOsd { .. }
+                                | AppEvent::AutoSwitchNotice { .. } => {}
                                 AppEvent::ConfigUpdated(_) => {
                                     let config = (*crate::config::load_settings()).clone();
                                     crate::ui::theme::set_preference(
@@ -2809,6 +2837,7 @@ fn run_ui_application(
                                 let _ = bus_pump.cmd_sender.send(choice.command(generation));
                             }
                             TrayEvent::Quit => {
+                                crate::ui::auto_osd::shutdown();
                                 bus_pump.shutdown();
                                 tray_pump.shutdown();
                                 cx.quit();

@@ -274,7 +274,7 @@ impl SchedulerEngine {
             } else {
                 None
             };
-            self.state.poll_and_check_with_executor(
+            let transitions = self.state.poll_and_check_with_executor(
                 minute,
                 &mut tasks,
                 &presets,
@@ -282,6 +282,48 @@ impl SchedulerEngine {
                 true,
                 &executor,
             );
+            // 仅基于调度器实际硬件写入成功的显式跃迁列表发出通知，杜绝空恢复误报或双跃迁漏报
+            let target_device = if transitions.is_empty() {
+                None
+            } else {
+                crate::device::hdr::resolve_configured_device_name()
+            };
+            for transition in transitions {
+                match transition {
+                    crate::presets::scheduler::SchedulerTransition::Activated { task_id } => {
+                        let task = tasks.iter().find(|t| t.id == task_id);
+                        let preset_name = task
+                            .and_then(|t| {
+                                if t.preset_id == crate::presets::BASELINE_PRESET_ID {
+                                    Some("初始基线".to_string())
+                                } else {
+                                    cfg.presets
+                                        .iter()
+                                        .find(|p| p.id == t.preset_id)
+                                        .map(|p| p.name.clone())
+                                }
+                            })
+                            .unwrap_or_else(|| "目标预设".into());
+                        let time_range = task
+                            .map(|t| format!(" ({}–{})", t.start, t.end))
+                            .unwrap_or_default();
+                        let _ = bus.event_sender.send(AppEvent::AutoSwitchNotice {
+                            title: format!("定时任务已生效{time_range}"),
+                            detail: format!("配置已自动切换至「{preset_name}」"),
+                            target_device_name: target_device.clone(),
+                            generation,
+                        });
+                    }
+                    crate::presets::scheduler::SchedulerTransition::Restored => {
+                        let _ = bus.event_sender.send(AppEvent::AutoSwitchNotice {
+                            title: "自动任务已结束".into(),
+                            detail: "显示器配置已自动还原".into(),
+                            target_device_name: target_device.clone(),
+                            generation,
+                        });
+                    }
+                }
+            }
         } else {
             self.state.poll_and_check_with_executor(
                 minute,

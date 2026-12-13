@@ -210,6 +210,15 @@ pub enum AppEvent {
     HotkeyOsd {
         message: Option<String>,
     },
+    /// 模式切换后自动调整配置完成的屏幕中下侧半透明提醒（由常驻进程直接展示，不拉起 GPUI）
+    AutoSwitchNotice {
+        title: String,
+        detail: String,
+        #[serde(default)]
+        target_device_name: Option<String>,
+        #[serde(default)]
+        generation: u64,
+    },
     ToolResult {
         report: String,
         is_error: bool,

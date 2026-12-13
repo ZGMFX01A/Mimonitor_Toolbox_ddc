@@ -1455,12 +1455,10 @@ impl Render for ToolsPage {
                             .text_xs()
                             .text_color(gpui::rgb(ThemeColors::TEXT_SECONDARY()))
                             .child(format!(
-                                "SDR 记忆: {}",
-                                self.config
-                                    .local_dimming_memory
-                                    .sdr
-                                    .map(|v| v.to_string())
-                                    .unwrap_or("未记录".into())
+                                "SDR 控光: {}",
+                                crate::device::picture::format_local_dimming_level(
+                                    self.config.local_dimming_memory.sdr
+                                )
                             ))
                             .child(
                                 div()
@@ -1468,12 +1466,10 @@ impl Render for ToolsPage {
                                     .child("|"),
                             )
                             .child(format!(
-                                "HDR 记忆: {}",
-                                self.config
-                                    .local_dimming_memory
-                                    .hdr
-                                    .map(|v| v.to_string())
-                                    .unwrap_or("未记录".into())
+                                "HDR 控光: {}",
+                                crate::device::picture::format_local_dimming_level(
+                                    self.config.local_dimming_memory.hdr
+                                )
                             )),
                     ),
             )

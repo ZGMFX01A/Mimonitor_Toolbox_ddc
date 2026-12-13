@@ -89,6 +89,12 @@ impl AdvancedPicture {
     pub fn update_state(&mut self, state: PictureParametersState, cx: &mut Context<Self>) {
         if !self.busy {
             self.state = state;
+        } else {
+            // 即使高级页正在执行参数写入，也同步最新 SDR/HDR 信号上下文，保持与主画面页一致
+            self.state.mode = state.mode;
+            self.state.mode_from_jni = state.mode_from_jni;
+            self.state.preset_scenario = state.preset_scenario;
+            self.state.hdr_active = state.hdr_active;
         }
         self.sync(cx);
     }

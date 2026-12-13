@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use crate::adb::AdbDeviceState;
 use crate::device::picture::{
-    get_picture_scene_name, is_hdr_picture_mode, PictureModePreset, PictureParametersState,
-    PictureSliderParam,
+    get_picture_scene_name, PictureModePreset, PictureParametersState, PictureSliderParam,
 };
 use crate::message::{AppCommand, MessageBus};
 use crate::ui::components::{
@@ -36,6 +35,9 @@ pub struct PicturePage {
 
     // 画面模式预设与 HDR/JNI 同步元数据
     pub confirmed_mode: Option<i32>,
+    /// 最新一次后台回读的真实画面模式（不受 pending_mode 遮蔽，确保与高级画面页的 HDR 上下文严格一致）
+    pub observed_mode: Option<i32>,
+    pub observed_mode_from_jni: bool,
     pub confirmed_preset_scenario: Option<i32>,
     pub confirmed_hdr_active: Option<bool>,
     pub last_jni_synced: bool,
@@ -180,6 +182,8 @@ impl PicturePage {
             is_error: false,
 
             confirmed_mode: None,
+            observed_mode: None,
+            observed_mode_from_jni: false,
             confirmed_preset_scenario: None,
             confirmed_hdr_active: None,
             last_jni_synced: false,
@@ -358,6 +362,8 @@ impl PicturePage {
         if !self.is_connected {
             self.clear_all_pending(cx);
             self.confirmed_mode = None;
+            self.observed_mode = None;
+            self.observed_mode_from_jni = false;
             self.confirmed_preset_scenario = None;
             self.confirmed_hdr_active = None;
             self.last_jni_synced = false;
@@ -414,6 +420,9 @@ impl PicturePage {
         self.is_fetching = false;
 
         // 1. 画面模式确认逻辑（允许同一预设大类的硬件实际模式确认，避免 HDR/子预设下卡死在待确认）
+        // 同步更新最新观测状态（与高级画面页严格一致），避免 pending_mode 遮蔽最新 SDR/HDR 上下文
+        self.observed_mode = state.mode;
+        self.observed_mode_from_jni = state.mode_from_jni;
         self.confirmed_preset_scenario = state.preset_scenario;
         self.confirmed_hdr_active = state.hdr_active;
         self.last_jni_synced = state.jni_synced;
@@ -705,18 +714,21 @@ impl Render for PicturePage {
         let is_connected = self.is_connected;
         let is_fetching = self.is_fetching;
 
-        // 真实场景名展示逻辑（优先结合子预设场景解析出更精准的 OSD 名称）
-        let is_hdr = self.confirmed_hdr_active == Some(true)
-            || self.confirmed_mode.is_some_and(is_hdr_picture_mode);
-        let display_mode = PictureParametersState {
-            mode: self.confirmed_mode,
+        // 真实场景名与 HDR 上下文统一使用同一份最新观测状态，避免出现“场景显示 HDR 但按钮显示 SDR”的矛盾
+        let signal_ctx = PictureParametersState {
+            mode: self.observed_mode.or(self.confirmed_mode),
+            mode_from_jni: self.observed_mode_from_jni,
             preset_scenario: self.confirmed_preset_scenario,
             hdr_active: self.confirmed_hdr_active,
             ..Default::default()
-        }
-        .effective_display_mode();
+        };
+        let is_hdr = signal_ctx.is_hdr_context();
+        let display_mode = signal_ctx.effective_display_mode();
         let scene_text = match display_mode {
             Some(m) => format!("{} ({})", get_picture_scene_name(m), m),
+            None if self.observed_mode.is_some() || self.confirmed_mode.is_some() => {
+                "待硬件确认".to_string()
+            }
             None => "未知场景".to_string(),
         };
         let is_scene_known = display_mode.is_some();

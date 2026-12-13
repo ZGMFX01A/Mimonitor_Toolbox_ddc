@@ -11,3 +11,4 @@ pub use tray_popup::TrayBrightnessPopupView;
 pub use tray_value_popup::TrayValuePopupView;
 
 pub mod osd;
+pub mod auto_osd;
