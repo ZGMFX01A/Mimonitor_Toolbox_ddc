@@ -362,18 +362,51 @@ mod imp {
         )
     }
 
+    /// 将文本编码为带尾随 NUL 哨兵的 UTF-16 缓冲区，并返回 `(buffer, valid_len)`。
+    ///
+    /// - 过滤嵌入式 `\0` 字符，避免提前截断；
+    /// - 空文本直接返回 `None`，绝不向 `DrawTextW` / `GetTextExtentPoint32W` 传入 Rust 空切片的悬垂非空指针（如 `0x2`）。
+    pub(super) fn encode_win32_text(text: &str) -> Option<(Vec<u16>, usize)> {
+        let mut wide = Vec::with_capacity(text.len() + 1);
+        for c in text.chars() {
+            if c != '\0' {
+                let mut buf = [0u16; 2];
+                wide.extend_from_slice(c.encode_utf16(&mut buf));
+            }
+        }
+        let valid_len = wide.len();
+        if valid_len == 0 {
+            return None;
+        }
+        // 追加尾随 NUL 哨兵，防止部分 Win32 文本 API 越过 cchText 探查终止符时越界读取
+        wide.push(0);
+        Some((wide, valid_len))
+    }
+
+    /// 安全调用 Win32 `DrawTextW`：空文本直接跳过，避免空切片悬垂指针触发 `USER32!DrawTextExW` 访问违例。
+    pub(super) unsafe fn draw_text_line(
+        hdc: HDC,
+        text: &str,
+        rect: &mut RECT,
+        flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+    ) {
+        let Some((mut buf, valid_len)) = encode_win32_text(text) else {
+            return;
+        };
+        let _ = DrawTextW(hdc, &mut buf[..valid_len], rect, flags);
+    }
+
     unsafe fn measure_text_width(
         hdc: HDC,
         font: windows::Win32::Graphics::Gdi::HFONT,
         text: &str,
     ) -> i32 {
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        if wide.is_empty() {
+        let Some((wide, valid_len)) = encode_win32_text(text) else {
             return 0;
-        }
+        };
         let old = SelectObject(hdc, font.into());
         let mut sz = SIZE::default();
-        let _ = GetTextExtentPoint32W(hdc, &wide, &mut sz);
+        let _ = GetTextExtentPoint32W(hdc, &wide[..valid_len], &mut sz);
         SelectObject(hdc, old);
         sz.cx
     }
@@ -412,8 +445,8 @@ mod imp {
         let content_w =
             title_w.max(detail_w) + dot_block + pad_x * 2 + (8.0 * scale).round() as i32;
         let win_w = content_w.clamp(min_w, max_w);
-        let has_detail = !detail.trim().is_empty();
-        let win_h = if has_detail {
+        let has_two_lines = !title.trim().is_empty() && !detail.trim().is_empty();
+        let win_h = if has_two_lines {
             (64.0 * scale).round() as i32
         } else {
             (44.0 * scale).round() as i32
@@ -595,8 +628,9 @@ mod imp {
         let f_detail = create_ui_font(detail_px, false);
         let text_flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
 
+        let has_title = !snapshot.title.trim().is_empty();
         let has_detail = !snapshot.detail.trim().is_empty();
-        if has_detail {
+        if has_title && has_detail {
             let mut title_rect = RECT {
                 left: text_left,
                 top: (10.0 * scale).round() as i32,
@@ -612,25 +646,27 @@ mod imp {
 
             let old_font = SelectObject(mem_dc, f_title.into());
             let _ = SetTextColor(mem_dc, title_color);
-            let mut title_w: Vec<u16> = snapshot.title.encode_utf16().collect();
-            let _ = DrawTextW(mem_dc, &mut title_w, &mut title_rect, text_flags);
+            draw_text_line(mem_dc, &snapshot.title, &mut title_rect, text_flags);
 
             SelectObject(mem_dc, f_detail.into());
             let _ = SetTextColor(mem_dc, detail_color);
-            let mut detail_w: Vec<u16> = snapshot.detail.encode_utf16().collect();
-            let _ = DrawTextW(mem_dc, &mut detail_w, &mut detail_rect, text_flags);
+            draw_text_line(mem_dc, &snapshot.detail, &mut detail_rect, text_flags);
             SelectObject(mem_dc, old_font);
-        } else {
-            let mut title_rect = RECT {
+        } else if has_title || has_detail {
+            let mut line_rect = RECT {
                 left: text_left,
                 top: 0,
                 right: text_right,
                 bottom: h,
             };
-            let old_font = SelectObject(mem_dc, f_title.into());
-            let _ = SetTextColor(mem_dc, title_color);
-            let mut title_w: Vec<u16> = snapshot.title.encode_utf16().collect();
-            let _ = DrawTextW(mem_dc, &mut title_w, &mut title_rect, text_flags);
+            let (font, color, text) = if has_title {
+                (f_title, title_color, snapshot.title.as_str())
+            } else {
+                (f_detail, detail_color, snapshot.detail.as_str())
+            };
+            let old_font = SelectObject(mem_dc, font.into());
+            let _ = SetTextColor(mem_dc, color);
+            draw_text_line(mem_dc, text, &mut line_rect, text_flags);
             SelectObject(mem_dc, old_font);
         }
 
@@ -812,16 +848,29 @@ mod imp {
                 LRESULT(0)
             }
             WM_PAINT => {
-                if !state_ptr.is_null() {
-                    let snapshot = {
-                        let state = (*state_ptr).lock();
-                        PaintSnapshot {
+                // 隐藏态或文本为空时仅验证更新区域后直接返回，避免新建 1x1 分层窗口首帧空绘
+                let snapshot = if !state_ptr.is_null() {
+                    let state = (*state_ptr).lock();
+                    if state.phase == AnimPhase::Hidden
+                        || (state.title.trim().is_empty() && state.detail.trim().is_empty())
+                    {
+                        None
+                    } else {
+                        Some(PaintSnapshot {
                             title: state.title.clone(),
                             detail: state.detail.clone(),
                             scale: state.scale,
-                        }
-                    };
+                        })
+                    }
+                } else {
+                    None
+                };
+                if let Some(snapshot) = snapshot {
                     paint_osd(hwnd, &snapshot);
+                } else {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
                 }
                 LRESULT(0)
             }
@@ -1121,8 +1170,8 @@ pub fn shutdown() {
 #[cfg(all(test, windows))]
 mod tests {
     use super::imp::{
-        compute_bottom_center_origin, compute_width_bounds, AutoOsdPayload, PayloadQueue,
-        MAX_QUEUE_LEN,
+        compute_bottom_center_origin, compute_width_bounds, draw_text_line, encode_win32_text,
+        AutoOsdPayload, PayloadQueue, MAX_QUEUE_LEN,
     };
 
     fn mk(t: &str, d: &str, generation: u64) -> AutoOsdPayload {
@@ -1204,5 +1253,66 @@ mod tests {
         let first = q.pop_for_generation(2).unwrap();
         assert_eq!(first.title, "新设备1");
         assert!(q.pop_for_generation(2).is_none());
+    }
+
+    #[test]
+    fn encode_win32_text_skips_empty_and_appends_nul_sentinel() {
+        assert!(encode_win32_text("").is_none());
+        assert!(encode_win32_text("\0\0").is_none());
+
+        let (buf, valid_len) = encode_win32_text("HDR\0模式").expect("non-empty text");
+        assert_eq!(valid_len, 5);
+        assert_eq!(buf.len(), 6);
+        assert_eq!(buf[valid_len], 0);
+        assert_eq!(String::from_utf16_lossy(&buf[..valid_len]), "HDR模式");
+    }
+
+    #[test]
+    fn draw_text_line_handles_empty_and_truncated_text_without_crashing() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+            SelectObject, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+        };
+
+        let flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+        unsafe {
+            let screen_dc = GetDC(None);
+            assert!(!screen_dc.is_invalid());
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            assert!(!mem_dc.is_invalid());
+            let bmp = CreateCompatibleBitmap(screen_dc, 120, 40);
+            assert!(!bmp.is_invalid());
+            let old = SelectObject(mem_dc, bmp.into());
+
+            // 关键回归场景：空字符串与纯 NUL 不得向 DrawTextW 传入悬垂空切片指针（0x2）
+            let mut r_empty = RECT {
+                left: 36,
+                top: 0,
+                right: 46,
+                bottom: 1,
+            };
+            draw_text_line(mem_dc, "", &mut r_empty, flags);
+            draw_text_line(mem_dc, "\0", &mut r_empty, flags);
+
+            // 正常中文与超长省略号绘制回归
+            let mut r_normal = RECT {
+                left: 8,
+                top: 0,
+                right: 112,
+                bottom: 40,
+            };
+            draw_text_line(
+                mem_dc,
+                "已切换至 HDR 模式，精密控光已自动调至 高 (3) — 超长文本省略测试",
+                &mut r_normal,
+                flags,
+            );
+
+            SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+        }
     }
 }
